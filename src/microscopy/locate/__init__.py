@@ -10,25 +10,44 @@ Public API:
 Pixel -> stage at srot=0, rot=0, tilt=0: dX = -(u-512)*pixel, dY = -(v-384)*pixel (docs/COMPETITION.md).
 """
 
+import numpy as np
+
 from microscopy import trace
 from microscopy.challenges import spec_for
 from microscopy.instrument import Instrument
-from microscopy.locate.detect import Candidate, find_candidates
+from microscopy.locate.detect import Candidate, find_candidates, structure_map
+from microscopy.locate.overview import StageMap, take_overview
+from microscopy.locate.recognise import find_target
 from microscopy.locate.search import raster_search
 from microscopy.types import Briefing, Result
 
-__all__ = ["Candidate", "find_candidates", "raster_search", "solve"]
+__all__ = ["Candidate", "StageMap", "find_candidates", "find_target", "raster_search", "solve", "take_overview"]
+
+STAGE_LIM = 6e-4  # the stage control stops here
+
+
+def _busiest_spot(stage_map: StageMap) -> Candidate:
+    """Fallback when no shape matches: the spot with the most edges. A guess, but it costs no extra writes."""
+    k = 8
+    busy = structure_map(stage_map.image, bin_k=k)
+    r, c = np.unravel_index(int(np.argmax(busy)), busy.shape)
+    row, col = (r + 0.5) * k, (c + 0.5) * k
+    x, y = stage_map.to_stage(row, col)
+    return Candidate(float(col), float(row), x, y, 0.0, "fallback: busiest spot")
 
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
-    """Answer: {"x": metres, "y": metres}. BASELINE: raster search, most structured spot."""
-    best = raster_search(inst, spec_for(briefing))
-    if best is None:
-        st = inst.readouts().get("stage") or {}
-        res = Result({"x": float(st.get("x", 0.0)), "y": float(st.get("y", 0.0))}, 0.0, "raster found nothing")
+    """Answer: {"x": metres, "y": metres}. Map the stage, recognise the target by shape, drive there. 3 writes."""
+    spec = spec_for(briefing)
+    stage_map = take_overview(inst)
+    found = find_target(stage_map, spec)
+    best = found or _busiest_spot(stage_map)
+    x, y = (float(np.clip(p, -STAGE_LIM, STAGE_LIM)) for p in (best.stage_x, best.stage_y))
+    inst.move_to(x, y)
+    if found:
+        why = f"recognised {spec.feature} by shape (match {best.score:.2f}); position not refined, uncalibrated"
     else:
-        res = Result({"x": best.stage_x, "y": best.stage_y}, 0.0,
-                     f"raster baseline: most structured spot (score {best.score:.3g}); uncalibrated",
-                     debug={"candidate": best.to_dict()})
+        why = f"nothing on the map looks like {spec.feature}: went to the busiest spot (a guess)"
+    res = Result({"x": x, "y": y}, 0.0, why, debug={"candidate": best.to_dict(), "recognised": found is not None})
     trace.result("locate", res)
     return res

@@ -7,7 +7,7 @@ unlocked: use them as ground truth (see TASK.md).
 Public API (locate, measure and the agent call these: keep the signatures):
     ensure_imaging(inst) -> None        vacuum + beam on + usable image
     autofocus(inst) -> float            sharpest focus, returns the sharpness score
-    align_column(inst) -> dict          source/aperture/stig-centre/stig; returns panel meters
+    align_column(inst) -> dict          source/aperture/stig-centre; returns panel meters
     solve(inst, briefing) -> Result     whole align stage; answer is always {}
 """
 
@@ -22,11 +22,12 @@ __all__ = ["align_column", "autofocus", "ensure_imaging", "solve"]
 
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
-    """Align the column. Answer is {} (never submitted). BASELINE: imaging on + coarse focus sweep."""
+    """Align the column. Answer is {} (never submitted). Column by its meters, then a coarse focus sweep."""
     ensure_imaging(inst)
     meters = align_column(inst)
     score = autofocus(inst)
-    res = Result(answer={}, confidence=0.0, why=f"baseline: focus sweep only (sharpness {score:.3g}); column untouched",
+    res = Result(answer={}, confidence=0.0, why=f"column: gun {meters['gun_pct']} %, wobble {meters['wobble_px']} px; "
+                     f"coarse focus sweep (sharpness {score:.3g}); stigmation not done; uncalibrated",
                  debug={"panel": meters, "sharpness": score})
     trace.result("align", res)
     return res
