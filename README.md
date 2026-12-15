@@ -15,6 +15,7 @@ Autonomous agent for a virtual SEM: **align → locate → measure**, with a con
      uv run python scripts/register.py --team boat-crew-2 --operator <your-name> --team-code cbI7Cg3--ZdegjVe
      ```
    - The team code lets anyone join our team: keep this repo **private**.
+   - Operator names already taken: `brendan`. Pick a different one (a taken name gives `409 name_taken`).
    - This writes `SEMTWIN_URL` and `SEMTWIN_KEY` to `.env` (git-ignored).
    - Already have a key? `cp .env.example .env` and paste it in.
 5. Check it works: `uv run python scripts/smoke.py` → ends with `OK: you're connected.`, saves `runs/smoke.png` and `runs/schema.json` (full control list).
