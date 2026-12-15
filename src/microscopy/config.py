@@ -1,0 +1,44 @@
+"""All tunable knobs in one place. Change values here, not in module code.
+
+Units are SI (s, m, C). See docs/COMPETITION.md for where the numbers come from.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNS_DIR = ROOT / "runs"
+FIXTURES_DIR = ROOT / "fixtures"
+CHALLENGES_JSON = ROOT / "docs" / "challenges.json"
+
+# ---- submission policy (orchestrator) ------------------------------------
+# Every challenge in this competition has attempts=1 and no restart: a wrong
+# answer scores 0, exactly like not answering. So confidence never vetoes a
+# submission. It decides WHEN to stop refining: once confidence >= this, submit.
+SUBMIT_CONFIDENCE = 0.9
+# Wall-clock seconds after `start` by which we submit our best answer no matter what.
+# Challenge budget is 600 s; leave margin for the submit round-trip and approval.
+SUBMIT_DEADLINE_S = 540.0
+# Seconds a human gets to answer the y/N submit prompt before we keep waiting
+# (time keeps counting: approvals cost score).
+APPROVAL_TIMEOUT_S = 60.0
+
+# ---- instrument ----------------------------------------------------------
+MAX_RPS = 15.0  # server allows 20/s per key; stay under it
+WD_MARGIN_M = 2e-4  # keep stage wd this far above wdMin (touch alarm = -50)
+IMAGE_SHAPE = (768, 1024)  # /image is always this shape, even at reduced scan res
+
+# ---- harness -------------------------------------------------------------
+# Seeds with seed % HOLDOUT_MODULUS == 0 are held out: nobody tunes on them.
+# The harness skips them unless you pass --include-holdout (final evaluation only).
+HOLDOUT_MODULUS = 5
+DEFAULT_DEV_SEEDS = (1, 2, 3, 4, 6, 7, 8, 9)
+
+# ---- Claude agent (orchestrator/agent.py) --------------------------------
+LLM_MODEL = "claude-opus-5-5"
+LLM_EFFORT = "low"  # low | medium | high | xhigh | max. Wall clock counts: start low.
+LLM_FAST = False  # speed="fast": ~2.5x output speed at 2x price. A/B it in the harness.
+LLM_MAX_TURNS = 40  # hard stop on agent loop iterations per run
+LLM_MAX_TOKENS = 16000
+LLM_IMAGE_MAX_PX = 512  # downscale frames before sending to Claude (tokens = latency)

@@ -1,10 +1,12 @@
-"""Module 3 - Locate (`locate` challenges).
+"""Module 3 - Locate: find the challenge's target and centre it.
 
-Find the target and return the stage (x, y) in metres that centres it.
-Server also requires: target in view, >= 15 px, and SHARP at submit time.
+Every challenge says "the target may be outside the initial field". Read the
+TargetSpec (microscopy.challenges.spec_for) to know what to look for.
 
-Planned files: search.py (stage scan strategy), detect.py (detection model)
-Pixel -> stage at srot=0: dX = -(u-512)*pixel, dY = -(v-384)*pixel (see docs/COMPETITION.md)
+Public API:
+    solve(inst, briefing) -> Result   answer {"x": m, "y": m} = stage position that centres the target.
+                                      Leaves the stage THERE so measure can image it.
+Pixel -> stage at srot=0, rot=0, tilt=0: dX = -(u-512)*pixel, dY = -(v-384)*pixel (docs/COMPETITION.md).
 """
 
 from microscopy.instrument import Instrument
@@ -13,4 +15,7 @@ from microscopy.types import Briefing, Result
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
     """Answer: {"x": metres, "y": metres}."""
-    raise NotImplementedError
+    ro = inst.readouts()
+    st = ro.get("stage") or {}
+    x, y = float(st.get("x", 0.0)), float(st.get("y", 0.0))
+    return Result(answer={"x": x, "y": y}, confidence=0.0, why="locate stub: returns current stage position")
