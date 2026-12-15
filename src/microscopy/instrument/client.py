@@ -48,13 +48,22 @@ class Ledger:
     touch_alarms: int = 0
     events: list[dict] = field(default_factory=list)
     run: dict | None = None  # latest server-side run budget (scored runs only)
+    sink: Any = field(default=None, repr=False)  # callable(kind, data): Instrument routes it to microscopy.trace
 
     @property
     def elapsed_s(self) -> float:
         return time.monotonic() - self.started
 
+    def snapshot(self) -> dict:
+        return {"requests": self.requests, "writes": self.writes, "images": self.images,
+                "touch_alarms": self.touch_alarms, "elapsed_s": round(self.elapsed_s, 3)}
+
     def log(self, kind: str, **data: Any) -> None:
-        self.events.append({"t": round(self.elapsed_s, 3), "kind": kind, **data})
+        """Record an event. `module=`, `image=`, `confidence=`, `why=` are trace fields (see microscopy.trace)."""
+        self.events.append({"t": round(self.elapsed_s, 3), "kind": kind,
+                            **{k: v for k, v in data.items() if k != "image"}})
+        if self.sink is not None:
+            self.sink(kind, dict(data))
 
 
 class Instrument:
@@ -63,8 +72,19 @@ class Instrument:
         self.min_interval_s = 1.0 / max_rps  # server allows 20/s; stay under it
         self.wd_margin_m = wd_margin_m  # keep wd at least this far above wdMin
         self.ledger = Ledger()
+        self.ledger.sink = self._trace
         self._last = 0.0
         self._alarm_was_on = False
+
+    def _trace(self, kind: str, data: dict) -> None:
+        from microscopy import trace
+
+        module = data.pop("module", "instrument")
+        image = data.pop("image", None)
+        confidence = data.pop("confidence", None)
+        why = data.pop("why", "")
+        trace.get().emit(module, kind, params=data, image=image, confidence=confidence, why=why,
+                         ledger=self.ledger.snapshot(), dose_C=self.ledger.dose_est_C)
 
     # ---- plumbing ---------------------------------------------------------
     def _call(self, name: str, fn, *args, **kwargs):
@@ -122,8 +142,11 @@ class Instrument:
         dose = float(ro.get("probeCurrent") or 0.0) * float(ro.get("frameTime") or 0.0)
         self.ledger.images += 1
         self.ledger.dose_est_C += dose
-        self.ledger.log("image", mag=ro.get("mag"), focus=ro.get("focus"), dose=dose)
-        return np.asarray(img, dtype=np.uint16), ro
+        img = np.asarray(img, dtype=np.uint16)
+        st = ro.get("stage") or {}
+        self.ledger.log("acquire", mag=ro.get("mag"), focus=ro.get("focus"), stage_x=st.get("x"), stage_y=st.get("y"),
+                        dose=dose, image=img)
+        return img, ro
 
     # ---- writes -----------------------------------------------------------
     def set(self, **values: Any) -> dict:

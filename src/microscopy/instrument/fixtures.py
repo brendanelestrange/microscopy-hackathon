@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-from microscopy.instrument.scene import H, W, Layer, Scene
+from microscopy.instrument.scene import H, Layer, Scene, W
 
 AUTOS = ("autoSource", "autoLens", "autoStigCentre", "autoFocus", "autoStig")
 REPLAY_KEYS = ("mag", "stageX", "stageY", "focus", "stigX", "stigY", "srot", "rot", "tilt", "res")
@@ -78,11 +78,11 @@ def _stitch(tiles: list[tuple[float, float, np.ndarray]], pixel: float) -> tuple
     ys = [-y for _, y, _ in tiles]
     x0, x1 = min(xs) - W / 2 * pixel, max(xs) + W / 2 * pixel
     y0, y1 = min(ys) - H / 2 * pixel, max(ys) + H / 2 * pixel
-    cw, ch = int(round((x1 - x0) / pixel)), int(round((y1 - y0) / pixel))
+    cw, ch = round((x1 - x0) / pixel), round((y1 - y0) / pixel)
     canvas = np.zeros((ch, cw), np.uint16)
     for (sx, sy, img), wx, wy in zip(tiles, xs, ys, strict=True):
-        c = int(round((wx - W / 2 * pixel - x0) / pixel))
-        r = int(round((wy - H / 2 * pixel - y0) / pixel))
+        c = round((wx - W / 2 * pixel - x0) / pixel)
+        r = round((wy - H / 2 * pixel - y0) / pixel)
         canvas[r : r + H, c : c + W] = img[: ch - r, : cw - c]
     return canvas, ((x0 + x1) / 2, (y0 + y1) / 2)
 

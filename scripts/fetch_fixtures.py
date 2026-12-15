@@ -20,7 +20,7 @@ RELEASE_TAG = "fixtures"
 def main() -> int:
     dist = config.ROOT / "dist"
     dist.mkdir(exist_ok=True)
-    r = subprocess.run(["gh", "release", "download", RELEASE_TAG, "--pattern", "fixtures.zip", "--dir", str(dist),
+    r = subprocess.run(check=False, args=["gh", "release", "download", RELEASE_TAG, "--pattern", "fixtures.zip", "--dir", str(dist),
                         "--clobber"])
     if r.returncode != 0:
         print("download failed: run `gh auth login`, or get dist/fixtures.zip from a teammate")

@@ -14,8 +14,9 @@ from __future__ import annotations
 
 import argparse
 import sys
+import time
 
-from microscopy import challenges
+from microscopy import challenges, config, trace
 from microscopy.orchestrator import run
 from microscopy.types import Briefing, Result
 
@@ -47,11 +48,19 @@ def main(argv: list[str] | None = None) -> int:
         p.error("--live and --i-mean-it must be given together")
 
     spec = challenges.spec(a.challenge)
+    run_dir = config.RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{a.challenge}{'-LIVE' if a.live else ''}"
+    with trace.run(run_dir):
+        inst, result = _run(a, spec)
+    print(f"trace: {run_dir / 'trace.jsonl'}  (dashboard: uv run streamlit run src/microscopy/dashboard/app.py)")
+    _report(inst, result)
+    return 0
+
+
+def _run(a, spec):
     if a.live:
         print(f"LIVE: this STARTS scored challenge {a.challenge}. Wall clock counts from now; one submission.")
         if not _ask("Start the scored run? [y/N] "):
-            print("aborted, nothing started")
-            return 1
+            raise SystemExit("aborted, nothing started")
         from microscopy.instrument import connect
         from microscopy.instrument.client import client
 
@@ -74,14 +83,16 @@ def main(argv: list[str] | None = None) -> int:
             result = run(inst, briefing, dry_run=True)
         finally:
             inst.s.close()
+    return inst, result
 
+
+def _report(inst, result) -> None:
     print("\nstages:")
     for name, st in result.debug.get("stages", {}).items():
         print(f"  {name:8s} conf={st['confidence']:.2f} answer={st['answer']}  why={st['why']}")
     led = inst.ledger
     print(f"ledger: {led.elapsed_s:.1f}s requests={led.requests} writes={led.writes} images={led.images} "
           f"dose={led.dose_est_C:.2e}C alarms={led.touch_alarms}")
-    return 0
 
 
 if __name__ == "__main__":

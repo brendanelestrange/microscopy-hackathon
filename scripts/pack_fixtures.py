@@ -66,7 +66,7 @@ def main(argv=None) -> int:
             make_mini(d, config.FIXTURES_DIR / "mini" / d.parent.name / d.name)
             print(f"mini: fixtures/mini/{d.parent.name}/{d.name}")
     if a.upload:
-        have = subprocess.run(["gh", "release", "view", RELEASE_TAG], capture_output=True).returncode == 0
+        have = subprocess.run(["gh", "release", "view", RELEASE_TAG], capture_output=True, check=False).returncode == 0
         if not have:
             subprocess.run(["gh", "release", "create", RELEASE_TAG, "--title", "Recorded sandbox fixtures",
                             "--notes", "Download with: uv run python scripts/fetch_fixtures.py"], check=True)

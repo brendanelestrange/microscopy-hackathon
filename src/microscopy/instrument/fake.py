@@ -28,7 +28,7 @@ import numpy as np
 from scipy import ndimage
 
 from microscopy.instrument.client import Instrument
-from microscopy.instrument.scene import H, W, Scene
+from microscopy.instrument.scene import H, Scene, W
 
 ALPHA = 2e-3  # beam convergence half-angle [rad]: blur sigma per metre of defocus
 K_STIG = 2e-4  # astigmatic focal split [m] per unit of stigmator error

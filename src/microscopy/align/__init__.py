@@ -1,29 +1,28 @@
 """Module 2 - Align: get from the challenge start state to a sharp, aligned image.
 
-Every challenge starts with severe column misalignment, defocus, tilt and scan
-rotation, and autoFocus/autoStig/autoSource/autoLens/autoStigCentre are LOCKED.
-In the sandbox they are unlocked: use them as ground truth (see TASK.md).
+Every challenge starts with severe column misalignment, defocus, tilt and scan rotation, and
+autoFocus/autoStig/autoSource/autoLens/autoStigCentre are LOCKED. In the sandbox they are
+unlocked: use them as ground truth (see TASK.md).
 
-Public API (other modules and the agent call these, keep the signatures):
-    ensure_imaging(inst) -> None      vacuum + beam on + usable image
-    autofocus(inst) -> float          sharpest focus, returns the sharpness score
-    solve(inst, briefing) -> Result   whole align stage, answer is always {}
+Public API (locate, measure and the agent call these: keep the signatures):
+    ensure_imaging(inst) -> None        vacuum + beam on + usable image
+    autofocus(inst) -> float            sharpest focus, returns the sharpness score
+    align_column(inst) -> dict          source/aperture/stig-centre/stig; returns panel meters
+    solve(inst, briefing) -> Result     whole align stage; answer is always {}
 """
 
+from microscopy import trace
+from microscopy.align.column import align_column
+from microscopy.align.focus import autofocus
+from microscopy.align.startup import ensure_imaging
 from microscopy.instrument import Instrument
 from microscopy.types import Briefing, Result
 
-
-def ensure_imaging(inst: Instrument) -> None:
-    """Get from any start state (vented / beam off) to a usable image."""
-    # stub: a naive baseline replaces this
-
-
-def autofocus(inst: Instrument) -> float:
-    """Set the sharpest focus; return the sharpness score."""
-    return 0.0  # stub: step 3 adds a naive baseline
+__all__ = ["align_column", "autofocus", "ensure_imaging", "solve"]
 
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
-    """Align the column. Answer is {} (never submitted in this competition)."""
-    return Result(answer={}, confidence=0.0, why="align stub: nothing done yet")
+    """Align the column. Answer is {} (never submitted in this competition). STUB."""
+    res = Result(answer={}, confidence=0.0, why="align stub: nothing done yet")
+    trace.result("align", res)
+    return res

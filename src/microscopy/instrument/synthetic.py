@@ -42,7 +42,7 @@ def _bands(x: np.ndarray, y: np.ndarray, pixel: float, edges: list[tuple[float, 
 
 def _pattern(cid: str, rng: np.random.Generator) -> tuple[np.ndarray, float, float]:
     """(mask in [0,1], pixel [m], truth value) for one challenge's target region."""
-    j = lambda lo, hi: float(rng.uniform(lo, hi))  # noqa: E731
+    j = lambda lo, hi: float(rng.uniform(lo, hi))
     q = cid.removeprefix("um-")
     if q in ("mems-width", "mems-pitch", "mems-gap", "tilt-height"):
         w, g1, g2 = j(2.0e-6, 3.0e-6), j(1.5e-6, 2.5e-6), j(3.5e-6, 5e-6)

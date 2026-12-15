@@ -7,10 +7,13 @@ Public API:
     solve(inst, briefing) -> Result   answer {"value": float}. This is what gets submitted.
 """
 
+from microscopy import trace
 from microscopy.instrument import Instrument
 from microscopy.types import Briefing, Result
 
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
     """Answer: {"value": float in SI}. Must always be finite (the server rejects NaN)."""
-    return Result(answer={"value": 1e-6}, confidence=0.0, why="measure stub: fixed junk value 1 um")
+    res = Result(answer={"value": 1e-6}, confidence=0.0, why="measure stub: fixed junk value 1 um")
+    trace.result("measure", res)
+    return res
