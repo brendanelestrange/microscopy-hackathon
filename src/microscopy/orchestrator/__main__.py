@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
 
             inst = connect(specimen=spec.specimen, seed=a.seed)
         try:
-            if not a.no_challenge_start:
+            if not a.no_challenge_start and a.source == "sandbox":  # fake starts in the challenge state
                 challenges.apply_challenge_start(inst, a.challenge)
             result = run(inst, briefing, dry_run=True)
         finally:

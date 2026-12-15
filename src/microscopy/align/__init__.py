@@ -16,7 +16,7 @@ from microscopy.types import Briefing, Result
 
 def ensure_imaging(inst: Instrument) -> None:
     """Get from any start state (vented / beam off) to a usable image."""
-    return None  # stub: step 3 adds a naive baseline
+    # stub: a naive baseline replaces this
 
 
 def autofocus(inst: Instrument) -> float:

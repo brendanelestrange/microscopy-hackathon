@@ -15,3 +15,9 @@ wheels/
 runs/*
 !runs/.gitkeep
 !.env.example
+
+# fixtures: big recordings live in the GitHub release `fixtures` (scripts/fetch_fixtures.py)
+fixtures/*
+!fixtures/mini/
+!fixtures/README.md
+dist/

@@ -62,7 +62,7 @@ def run_stages(inst: Instrument, briefing: Briefing, stages: tuple[str, ...] | N
         t0 = time.monotonic()
         try:
             res = STAGE_MODULES[name].solve(inst, briefing)
-        except Exception as e:  # keep going: a broken stage must not lose the run
+        except Exception as e:  # noqa: BLE001 - a broken stage must not lose the run
             res = Result(answer={}, confidence=0.0, why=f"{name} raised {type(e).__name__}: {e}")
         res.debug.setdefault("stage_s", round(time.monotonic() - t0, 3))
         out[name] = res

@@ -22,6 +22,7 @@ class RawSession(Protocol):
     """Subset of semtwin.Session we rely on (see docs/COMPETITION.md)."""
 
     def schema(self) -> dict: ...
+    def get(self) -> dict: ...
     def set(self, **values: Any) -> dict: ...
     def act(self, name: str) -> dict: ...
     def wait(self, seconds: float) -> dict: ...
@@ -106,6 +107,14 @@ class Instrument:
 
     def readouts(self) -> dict:
         return self._call("readouts", self.s.readouts)
+
+    def controls(self) -> dict:
+        """Current control values (SI): GET /controls."""
+        return self._call("controls", self.s.get)
+
+    def state(self) -> dict:
+        """{"readouts": ..., "controls": ...} in one request."""
+        return self._call("state", self.s.state)
 
     def acquire(self) -> tuple[np.ndarray, dict]:
         img, ro = self._call("acquire", self.s.acquire)
