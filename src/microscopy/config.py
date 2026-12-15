@@ -35,8 +35,12 @@ IMAGE_SHAPE = (768, 1024)  # /image is always this shape, even at reduced scan r
 HOLDOUT_MODULUS = 5
 DEFAULT_DEV_SEEDS = (1, 2, 3, 4, 6, 7, 8, 9)
 # Offline runs have no real latency: estimate live wall time as requests x this. Measure it with
-# `harness --source live` and update (probe on 2026-12-14: roughly 0.1-0.4 s per request incl. rendering).
-LIVE_S_PER_REQUEST = 0.25
+# `harness --source live` and update.
+# Measured 2026-12-15 (asic seed 1, healthy part of the run): 30 requests in 44.0 s = 1.47 s/request.
+# set ~0.7 s median, acquire ~2.15 s median (wait(frameTime) + ~350 kB PNG). Server was loaded (503 busy
+# soon after), so this may be pessimistic. Not counted here: session creation (~45 s, before `start`)
+# and 503-busy stalls (the server excludes engine-page waits from scored time).
+LIVE_S_PER_REQUEST = 1.5
 
 # ---- Claude agent (orchestrator/agent.py) --------------------------------
 LLM_MODEL = "claude-opus-5-5"
