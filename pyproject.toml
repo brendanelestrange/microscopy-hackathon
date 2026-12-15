@@ -1,0 +1,37 @@
+[project]
+name = "microscopy"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "Brendan", email = "brendan@vols.utk.edu" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "opencv-python-headless>=5.1.0.95",
+    "pandas>=3.1.2",
+    "pydantic>=2.14.4",
+    "python-dotenv>=1.2.4",
+    "rich>=15.0.0",
+    "scikit-image>=0.26.0",
+    "scipy>=1.18.1",
+    "semtwin[gym,mcp]",
+    "streamlit>=1.68.0",
+    "tenacity>=9.2.1",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.8,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]
+
+[tool.uv.sources]
+semtwin = { git = "https://github.com/daguiam/semtwin-hackathon" }
