@@ -6,6 +6,11 @@ Sandbox dry run (safe, default). Recreates the challenge start state in YOUR san
 Offline (no API, no key):
     uv run python -m microscopy.orchestrator --challenge um-mems-width --seed 1 --source fake
 
+Claude agent instead of the scripted pipeline (needs ANTHROPIC_API_KEY or `ant auth login`):
+    uv run python -m microscopy.orchestrator --challenge um-mems-width --source fake --mode agent
+    ... --mode agent --record-cassette runs/c.json     # save Claude's responses for offline replay
+    ... --mode agent --replay-cassette runs/c.json     # replay them: free, deterministic
+
 SCORED run (starts the clock, one submission, no restart). Needs BOTH flags and two prompts:
     uv run python -m microscopy.orchestrator --challenge um-mems-width --live --i-mean-it
 """
@@ -17,7 +22,7 @@ import sys
 import time
 
 from microscopy import challenges, config, trace
-from microscopy.orchestrator import run
+from microscopy.orchestrator import run as run_scripted
 from microscopy.types import Briefing, Result
 
 
@@ -34,6 +39,42 @@ def confirm_submit(briefing: Briefing, result: Result) -> bool:
     return _ask("Submit? This is the ONLY attempt. [y/N] ")
 
 
+def approve_proposal(p: dict) -> bool:
+    print(f"\nAgent proposes value={p['value']:.6g} confidence={p['confidence']:.2f}\n  why: {p['why']}")
+    return _ask("Accept the agent's reasoning? (No = keep the value, confidence 0) [y/N] ")
+
+
+def ask_operator(question: str) -> str:
+    print(f"\nAgent asks: {question}")
+    try:
+        return input("answer (empty = 'decide yourself'): ").strip() or "Decide yourself."
+    except EOFError:
+        return "Decide yourself."
+
+
+def make_runner(a):
+    """(inst, briefing, dry_run, confirm) -> Result, for the chosen mode."""
+    if a.mode == "scripted":
+        return run_scripted
+    from microscopy.orchestrator.agent import run_agent
+    from microscopy.orchestrator.llm import AnthropicLLM, RecordingLLM, ReplayLLM
+
+    if a.replay_cassette:
+        llm = ReplayLLM(a.replay_cassette)
+    else:
+        llm = AnthropicLLM(effort=a.effort, fast=a.fast)
+        if a.record_cassette:
+            llm = RecordingLLM(llm, a.record_cassette)
+    interactive = sys.stdin.isatty()
+
+    def runner(inst, briefing, dry_run=True, confirm=None):
+        return run_agent(inst, briefing, dry_run=dry_run, confirm=confirm, llm=llm,
+                         ask=ask_operator if interactive else None,
+                         approve=approve_proposal if (interactive and not dry_run) else None)
+
+    return runner
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="python -m microscopy.orchestrator")
     p.add_argument("--challenge", required=True, choices=challenges.challenge_ids())
@@ -42,6 +83,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-challenge-start", action="store_true", help="sandbox: skip start controls + misalign")
     p.add_argument("--live", action="store_true", help="SCORED run: starts the challenge clock")
     p.add_argument("--i-mean-it", action="store_true", help="required together with --live")
+    p.add_argument("--mode", choices=("scripted", "agent"), default="scripted")
+    p.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default=config.LLM_EFFORT)
+    p.add_argument("--fast", action="store_true", default=config.LLM_FAST, help="agent: speed=fast (2x price)")
+    p.add_argument("--record-cassette", help="agent: save Claude responses to this JSON")
+    p.add_argument("--replay-cassette", help="agent: replay a saved cassette instead of calling Claude")
     a = p.parse_args(argv)
 
     if a.live != a.i_mean_it:
@@ -50,13 +96,13 @@ def main(argv: list[str] | None = None) -> int:
     spec = challenges.spec(a.challenge)
     run_dir = config.RUNS_DIR / f"{time.strftime('%Y%m%d-%H%M%S')}-{a.challenge}{'-LIVE' if a.live else ''}"
     with trace.run(run_dir):
-        inst, result = _run(a, spec)
+        inst, result = _run(a, spec, make_runner(a))
     print(f"trace: {run_dir / 'trace.jsonl'}  (dashboard: uv run streamlit run src/microscopy/dashboard/app.py)")
     _report(inst, result)
     return 0
 
 
-def _run(a, spec):
+def _run(a, spec, run):
     if a.live:
         print(f"LIVE: this STARTS scored challenge {a.challenge}. Wall clock counts from now; one submission.")
         if not _ask("Start the scored run? [y/N] "):

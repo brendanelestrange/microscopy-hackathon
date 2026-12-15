@@ -32,7 +32,7 @@ def main(argv=None) -> int:
             from microscopy.orchestrator.llm import ReplayLLM
 
             run_agent(inst, challenges.briefing(CID), dry_run=True,
-                      llm=ReplayLLM(CASSETTE_DIR / "example-um-asic-pad.json"), approve=lambda req: True)
+                      llm=ReplayLLM(CASSETTE_DIR / "demo-scripted-um-asic-pad.json"), approve=lambda req: True)
         else:
             orchestrator.run(inst, challenges.briefing(CID))
     finally:

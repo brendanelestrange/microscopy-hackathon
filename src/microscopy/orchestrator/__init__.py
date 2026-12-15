@@ -76,14 +76,21 @@ def run(
     dry_run: bool = True,
     confirm: Confirm | None = None,
 ) -> Result:
-    """Run the pipeline for one briefing. Returns the final (submitted or would-be) Result.
+    """Run the scripted pipeline for one briefing. Returns the final (submitted or would-be) Result.
 
     result.debug has: stages (per-stage answer/confidence/why), would_submit, submitted, server.
+    The Claude agent (orchestrator/agent.py) is the alternative; both end in `finalize`.
     """
     stages = run_stages(inst, briefing)
     final = stages.get(PIPELINES[briefing.kind][-1]) or Result(answer={}, confidence=0.0, why="final stage missing")
-    ok = valid_answer(briefing.kind, final.answer)
     final.debug["stages"] = {k: {"answer": v.answer, "confidence": v.confidence, "why": v.why} for k, v in stages.items()}
+    return finalize(inst, briefing, final, dry_run, confirm)
+
+
+def finalize(inst: Instrument, briefing: Briefing, final: Result, dry_run: bool = True,
+             confirm: Confirm | None = None) -> Result:
+    """The ONE place that submits. Validates the answer, logs the decision, asks for confirmation when live."""
+    ok = valid_answer(briefing.kind, final.answer)
     final.debug["would_submit"] = ok
     final.debug["submitted"] = False
     final.debug["elapsed_s"] = round(elapsed_s(inst), 3)
@@ -93,7 +100,7 @@ def run(
             "a live run still submits (wrong = 0 = no answer)"
         )
     inst.ledger.log("decision", module="orchestrator", would_submit=ok, answer=final.answer,
-                    confidence=final.confidence, dry_run=dry_run)
+                    confidence=final.confidence, dry_run=dry_run, why=final.why)
     if not ok:
         final.why = f"NOT SUBMITTABLE (invalid answer {final.answer}); {final.why}"
         return final
