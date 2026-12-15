@@ -29,7 +29,8 @@ Files: `client.py` (Instrument, Ledger, connect), `fake.py` (FakeSession physics
 
 ## Baseline (2026-12-14)
 - Full scripted pipeline on fake: 73 requests, 35 writes, 32 images per challenge (budget 180 writes).
-- `LIVE_S_PER_REQUEST = 0.25` in config.py is a guess: measure it with `harness --source live` and update.
+- `LIVE_S_PER_REQUEST = 1.5` in config.py, measured live 2026-12-15 (set ~0.7 s, acquire ~2.15 s, 1 case on a loaded
+  server). So the fake pipeline's 70 requests is ~105 s live, not 17.5 s. Re-measure when the server is quiet.
 
 ## Open items
 - Record more fixture seeds (`scripts/record.py --seeds 2 3`), upload with `scripts/pack_fixtures.py --upload`.
