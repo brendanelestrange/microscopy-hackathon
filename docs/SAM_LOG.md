@@ -189,6 +189,26 @@ the bright square is visible. The border is probably the metal under the passiva
 | Model software | conda environment `microsam` | no |
 | Downloaded model weights | `~/Library/Caches/micro_sam/models/` | no |
 
+## Recreating the images (they are not in git)
+
+The 59 scouting images and the sample training frames are too big for git and exist only on Varrun's laptop.
+To make them again you need your own API key in `.env`. The scouting script closes any sandbox you have open.
+
+```bash
+# 1. Scouting images (sandbox only, nothing is submitted). Safe to rerun: finished images are skipped.
+for n in 1 2 3; do
+  PYTHONPATH=src uv run python scripts/scout.py segmentation/shots/shots$n.json runs/sam/scout
+done
+# 2. Masks and overlays for soimems seed 1
+PYTHONPATH=src uv run python scripts/make_masks.py segmentation/geometry/soimems-1.json runs/sam/scout
+# 3. Sample training frames
+PYTHONPATH=src uv run python -m microscopy.segment.crops segmentation/geometry/soimems-1.json runs/sam/scout runs/sam/crops --n 30
+```
+
+The same structures appear in the same places, but the images will not be pixel-for-pixel identical. In particular,
+the original round 1 images (`shots1.json`) were taken before the stale-scan fix, so new ones may look different:
+cleaner on soimems and asic, but possibly more washed out on photonic and metalens because of charging.
+
 ## Rules followed
 
 - Sandbox only: never start, submit or give up a scored challenge.
