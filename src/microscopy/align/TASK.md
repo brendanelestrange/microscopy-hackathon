@@ -1,6 +1,8 @@
 # align: startup, column alignment, focus
 
-Owner: Chloe Kirk
+Owner: Langa Lunga (also owns locate)
+
+Do align first: locate and measure call `autofocus`, and every benchmark downstream depends on a sharp image.
 
 ## Goal
 From the challenge start state (gun ~4 % transmission, aperture wobble ~11 px, stig off, defocused,

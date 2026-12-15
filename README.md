@@ -41,12 +41,15 @@ Each module has a `TASK.md`: goal, exact interface, what it may call, metric, ba
 | # | Package | Job | Owner | Needs API key |
 |---|---------|-----|-------|---|
 | 1 | [`instrument/`](src/microscopy/instrument/TASK.md) | Wrapper (rate limit, ledger, touch guard), FakeInstrument, fixtures | Brendan | yes |
-| 2 | [`align/`](src/microscopy/align/TASK.md) | Startup, gun/aperture/stig, autofocus | Chloe Kirk | yes |
-| 3 | [`locate/`](src/microscopy/locate/TASK.md) | Search the stage, centre the target | Langa Lunga | yes |
+| 2 | [`align/`](src/microscopy/align/TASK.md) | Startup, gun/aperture/stig, autofocus | Langa Lunga | yes |
+| 3 | [`locate/`](src/microscopy/locate/TASK.md) | Search the stage, centre the target | Langa Lunga | (same key) |
 | 4 | [`measure/`](src/microscopy/measure/TASK.md) | Edges, sub-pixel fit, px → SI, one value + confidence | Ahadu Mengesha | yes |
 | 5 | [`orchestrator/`](src/microscopy/orchestrator/TASK.md) | Pipeline, deadline, single submit path, Claude agent | Brendan | yes |
-| 6 | [`harness/`](src/microscopy/harness/TASK.md) | Benchmarks: accuracy, time, dose, expected score | Varrun Prakash | no (offline) |
+| 6 | [`harness/`](src/microscopy/harness/TASK.md) | Benchmarks: accuracy, time, dose, expected score | Varrun Prakash | yes |
 | 7 | [`dashboard/`](src/microscopy/dashboard/TASK.md) | Live/replay view of the trace, presentation | Angelina Ju | no (offline) |
+| 8 | [`fixtures/`](fixtures/README.md) | Ground-truth labels for recorded data, fake-vs-real checks | Chloe Kirk | no (offline) |
+
+API keys (the team limit is 4): Brendan, Langa, Ahadu, Varrun.
 
 Shared: `imaging/` (sharpness, px→m, preprocessing), `trace.py` (JSONL every module emits to),
 `scoring.py` (real scoring formula), `challenges.py` (the 16 targets), `config.py` (all tunable numbers).

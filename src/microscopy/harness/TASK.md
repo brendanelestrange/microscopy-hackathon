@@ -1,6 +1,6 @@
 # harness: benchmarks that decide what we ship
 
-Owner: Varrun Prakash
+Owner: Varrun Prakash (has an API key)
 
 ## Goal
 Everyone's PR is judged by harness numbers. Make them trustworthy (truth), cheap (offline) and fair
@@ -16,7 +16,8 @@ Files: `cases.py` (holdout), `truth.py` (truth per source, oracles that isolate 
 (per-module metrics, calibration, expected score), `runner.py`, `__main__.py`. Scoring: `microscopy/scoring.py`.
 
 ## May call
-Everything (it is the test bench). Live only with your own sandbox, sequentially.
+Everything (it is the test bench). Your key is for `--source live` runs, timing calibration and recording
+fixtures: your own sandbox only, sequentially (connect() closes your previous sandbox).
 
 ## Metric
 How well harness predictions match reality: est_live_s vs real wall time (`--source live`), fake vs fixtures vs live gaps.
@@ -25,7 +26,9 @@ How well harness predictions match reality: est_live_s vs real wall time (`--sou
 See the module TASK.md files. A 48-case module run takes about 1 min offline.
 
 ## Open items
-- Fixture truth for locate/measure: `scripts/label.py` (click target on the L0 mosaic, record a value).
+- Fixture truth (labels.json) comes from Chloe (fixtures/README.md); it is loaded automatically, so locate/measure
+  get fixture numbers as soon as labels exist. Report how many cases have labels.
+- Record more fixture seeds with your key: `scripts/record.py --seeds 2 3 4`.
 - Measure `LIVE_S_PER_REQUEST` live and add LLM latency for agent mode.
 - A `--compare runs/A runs/B` diff table for PRs. Parallel offline runs (multiprocessing).
 

@@ -1,6 +1,6 @@
 # locate: find the target and centre it
 
-Owner: Langa Lunga
+Owner: Langa Lunga (also owns align)
 
 ## Goal
 Given the briefing (which feature, e.g. "M4 metal line", "bond pad", "lens pillar"), move the stage so the
