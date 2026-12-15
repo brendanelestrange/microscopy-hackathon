@@ -18,7 +18,7 @@ def test_snapshot_has_16_measure_challenges():
 
 
 @pytest.mark.parametrize("mod,keys", [(align, set()), (locate, {"x", "y"}), (measure, {"value"})])
-def test_stubs_return_valid_shape(stub_inst, mod, keys):
+def test_solvers_return_valid_shape(stub_inst, mod, keys):
     r = mod.solve(stub_inst, challenges.briefing("um-mems-width"))
     assert isinstance(r, Result) and set(r.answer) == keys and r.why
     assert all(math.isfinite(v) for v in r.answer.values())

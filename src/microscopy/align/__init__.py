@@ -22,7 +22,11 @@ __all__ = ["align_column", "autofocus", "ensure_imaging", "solve"]
 
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
-    """Align the column. Answer is {} (never submitted in this competition). STUB."""
-    res = Result(answer={}, confidence=0.0, why="align stub: nothing done yet")
+    """Align the column. Answer is {} (never submitted). BASELINE: imaging on + coarse focus sweep."""
+    ensure_imaging(inst)
+    meters = align_column(inst)
+    score = autofocus(inst)
+    res = Result(answer={}, confidence=0.0, why=f"baseline: focus sweep only (sharpness {score:.3g}); column untouched",
+                 debug={"panel": meters, "sharpness": score})
     trace.result("align", res)
     return res

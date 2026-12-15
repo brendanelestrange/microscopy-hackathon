@@ -9,7 +9,8 @@ class StubSession:
 
     def __init__(self):
         self.ro = {"wdMin": 1e-3, "touchAlarm": False, "probeCurrent": 1e-10, "frameTime": 0.5,
-                   "stage": {"x": 1e-5, "y": -2e-5, "wd": 0.01, "tilt": 0, "rot": 0}, "pixel": 4e-7}
+                   "stage": {"x": 1e-5, "y": -2e-5, "wd": 0.01, "tilt": 0, "rot": 0}, "pixel": 4e-7,
+                   "vacuum": "vac", "beam": True, "focus": 0.0112}
         self.submitted = []
         self.closed = False
 
@@ -18,6 +19,9 @@ class StubSession:
 
     def readouts(self):
         return dict(self.ro)
+
+    def get(self):
+        return {"focus": self.ro["focus"]}
 
     def acquire(self):
         return np.zeros((768, 1024), np.uint16), dict(self.ro)

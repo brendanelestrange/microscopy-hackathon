@@ -73,6 +73,8 @@ class Instrument:
         self.wd_margin_m = wd_margin_m  # keep wd at least this far above wdMin
         self.ledger = Ledger()
         self.ledger.sink = self._trace
+        # Actions refused locally (the harness blocks the sandbox autos while a solver runs, to mimic a scored run).
+        self.blocked_actions: set[str] = set()
         self._last = 0.0
         self._alarm_was_on = False
 
@@ -159,6 +161,8 @@ class Instrument:
         return out
 
     def act(self, name: str) -> dict:
+        if name in self.blocked_actions:
+            raise PermissionError(f"action {name!r} is locked in scored runs (blocked by the harness)")
         out = self._call("act", self.s.act, name)
         self.ledger.log("act", name=name)
         return out

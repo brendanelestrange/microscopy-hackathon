@@ -34,6 +34,9 @@ IMAGE_SHAPE = (768, 1024)  # /image is always this shape, even at reduced scan r
 # The harness skips them unless you pass --include-holdout (final evaluation only).
 HOLDOUT_MODULUS = 5
 DEFAULT_DEV_SEEDS = (1, 2, 3, 4, 6, 7, 8, 9)
+# Offline runs have no real latency: estimate live wall time as requests x this. Measure it with
+# `harness --source live` and update (probe on 2026-12-14: roughly 0.1-0.4 s per request incl. rendering).
+LIVE_S_PER_REQUEST = 0.25
 
 # ---- Claude agent (orchestrator/agent.py) --------------------------------
 LLM_MODEL = "claude-opus-5-5"
