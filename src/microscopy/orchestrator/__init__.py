@@ -1,23 +1,116 @@
-"""Module 5 - Orchestrator.
+"""Module 5 - Orchestrator: briefing -> stages -> (maybe) submit.
 
-Read the briefing, run modules in order, gate submission on confidence.
-Wrong answers cost 100 pts each: never submit below SUBMIT_CONFIDENCE.
-Time is wall clock and counts from run start: do slow setup BEFORE c.start(id).
+Every challenge in this competition is `measure`, so the default pipeline is
+align -> locate -> measure. Only the LAST stage's answer is submitted.
+
+Submission policy (see docs/COMPETITION.md, "Why there is no veto gate"):
+- attempts=1 and no restart, so a wrong answer scores 0, the same as not answering.
+- So we never withhold a valid answer in a live run. Confidence decides when to
+  STOP refining (config.SUBMIT_CONFIDENCE); config.SUBMIT_DEADLINE_S is the hard stop.
+- dry_run=True (the default) only logs what it WOULD submit.
+- A live submit needs dry_run=False AND a `confirm` callback that returns True
+  (the CLI wires that to `--live --i-mean-it` plus a y/N prompt).
 """
 
-from microscopy import align, locate, measure
+from __future__ import annotations
+
+import math
+import time
+from collections.abc import Callable
+from typing import Any
+
+from microscopy import align, config, locate, measure
 from microscopy.instrument import Instrument
 from microscopy.types import Briefing, Result
 
-SUBMIT_CONFIDENCE = 0.9  # tune with harness data
+# Stage name -> module. Looked up at call time so tests can monkeypatch module.solve.
+STAGE_MODULES = {"align": align, "locate": locate, "measure": measure}
 
-SOLVERS = {"align": align.solve, "locate": locate.solve, "measure": measure.solve}
+# Briefing.kind -> stages to run, in order. The last stage's answer is submitted.
+PIPELINES: dict[str, tuple[str, ...]] = {
+    "measure": ("align", "locate", "measure"),
+    "locate": ("align", "locate"),
+    "align": ("align",),
+}
+
+Confirm = Callable[[Briefing, Result], bool]
+
+# answer fields the server expects for each kind
+ANSWER_KEYS = {"measure": {"value"}, "locate": {"x", "y"}, "align": set()}
 
 
-def run(inst: Instrument, briefing: Briefing, dry_run: bool = True) -> Result:
-    result = SOLVERS[briefing.kind](inst, briefing)
-    inst.ledger.log("result", kind=briefing.kind, confidence=result.confidence, why=result.why)
-    if dry_run or result.confidence < SUBMIT_CONFIDENCE:
-        return result
-    inst.submit(**result.answer)
-    return result
+def elapsed_s(inst: Instrument) -> float:
+    """Time that counts for the score: server run clock if we have it, else our own."""
+    run = inst.ledger.run or {}
+    return float(run.get("time_used", inst.ledger.elapsed_s))
+
+
+def valid_answer(kind: str, answer: dict[str, Any]) -> bool:
+    if set(answer) != ANSWER_KEYS.get(kind, set(answer)):
+        return False
+    return all(isinstance(v, (int, float)) and math.isfinite(v) for v in answer.values())
+
+
+def run_stages(inst: Instrument, briefing: Briefing, stages: tuple[str, ...] | None = None) -> dict[str, Result]:
+    """Run the pipeline. A stage that raises is logged and replaced by a 0-confidence Result."""
+    stages = stages or PIPELINES[briefing.kind]
+    out: dict[str, Result] = {}
+    for name in stages:
+        if elapsed_s(inst) > config.SUBMIT_DEADLINE_S:
+            inst.ledger.log("deadline", module="orchestrator", skipped=name)
+            break
+        t0 = time.monotonic()
+        try:
+            res = STAGE_MODULES[name].solve(inst, briefing)
+        except Exception as e:  # noqa: BLE001 - a broken stage must not lose the run
+            res = Result(answer={}, confidence=0.0, why=f"{name} raised {type(e).__name__}: {e}")
+        res.debug.setdefault("stage_s", round(time.monotonic() - t0, 3))
+        out[name] = res
+        inst.ledger.log("stage", module=name, answer=res.answer, confidence=res.confidence, why=res.why)
+    return out
+
+
+def run(
+    inst: Instrument,
+    briefing: Briefing,
+    dry_run: bool = True,
+    confirm: Confirm | None = None,
+) -> Result:
+    """Run the scripted pipeline for one briefing. Returns the final (submitted or would-be) Result.
+
+    result.debug has: stages (per-stage answer/confidence/why), would_submit, submitted, server.
+    The Claude agent (orchestrator/agent.py) is the alternative; both end in `finalize`.
+    """
+    stages = run_stages(inst, briefing)
+    final = stages.get(PIPELINES[briefing.kind][-1]) or Result(answer={}, confidence=0.0, why="final stage missing")
+    final.debug["stages"] = {k: {"answer": v.answer, "confidence": v.confidence, "why": v.why} for k, v in stages.items()}
+    return finalize(inst, briefing, final, dry_run, confirm)
+
+
+def finalize(inst: Instrument, briefing: Briefing, final: Result, dry_run: bool = True,
+             confirm: Confirm | None = None) -> Result:
+    """The ONE place that submits. Validates the answer, logs the decision, asks for confirmation when live."""
+    ok = valid_answer(briefing.kind, final.answer)
+    final.debug["would_submit"] = ok
+    final.debug["submitted"] = False
+    final.debug["elapsed_s"] = round(elapsed_s(inst), 3)
+    if final.confidence < config.SUBMIT_CONFIDENCE:
+        final.debug["note"] = (
+            f"confidence {final.confidence:.2f} < SUBMIT_CONFIDENCE {config.SUBMIT_CONFIDENCE}: "
+            "a live run still submits (wrong = 0 = no answer)"
+        )
+    inst.ledger.log("decision", module="orchestrator", would_submit=ok, answer=final.answer,
+                    confidence=final.confidence, dry_run=dry_run, why=final.why)
+    if not ok:
+        final.why = f"NOT SUBMITTABLE (invalid answer {final.answer}); {final.why}"
+        return final
+    if dry_run:
+        print(f"[dry-run] WOULD SUBMIT {briefing.id}: {final.answer} conf={final.confidence:.2f} why={final.why}")
+        return final
+    if confirm is None or not confirm(briefing, final):
+        inst.ledger.log("submit_declined", module="orchestrator")
+        print("[live] submit NOT confirmed: nothing sent")
+        return final
+    final.debug["server"] = inst.submit(**final.answer)
+    final.debug["submitted"] = True
+    return final

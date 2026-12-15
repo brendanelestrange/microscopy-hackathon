@@ -22,6 +22,7 @@ class RawSession(Protocol):
     """Subset of semtwin.Session we rely on (see docs/COMPETITION.md)."""
 
     def schema(self) -> dict: ...
+    def get(self) -> dict: ...
     def set(self, **values: Any) -> dict: ...
     def act(self, name: str) -> dict: ...
     def wait(self, seconds: float) -> dict: ...
@@ -47,13 +48,22 @@ class Ledger:
     touch_alarms: int = 0
     events: list[dict] = field(default_factory=list)
     run: dict | None = None  # latest server-side run budget (scored runs only)
+    sink: Any = field(default=None, repr=False)  # callable(kind, data): Instrument routes it to microscopy.trace
 
     @property
     def elapsed_s(self) -> float:
         return time.monotonic() - self.started
 
+    def snapshot(self) -> dict:
+        return {"requests": self.requests, "writes": self.writes, "images": self.images,
+                "touch_alarms": self.touch_alarms, "elapsed_s": round(self.elapsed_s, 3)}
+
     def log(self, kind: str, **data: Any) -> None:
-        self.events.append({"t": round(self.elapsed_s, 3), "kind": kind, **data})
+        """Record an event. `module=`, `image=`, `confidence=`, `why=` are trace fields (see microscopy.trace)."""
+        self.events.append({"t": round(self.elapsed_s, 3), "kind": kind,
+                            **{k: v for k, v in data.items() if k != "image"}})
+        if self.sink is not None:
+            self.sink(kind, dict(data))
 
 
 class Instrument:
@@ -62,8 +72,21 @@ class Instrument:
         self.min_interval_s = 1.0 / max_rps  # server allows 20/s; stay under it
         self.wd_margin_m = wd_margin_m  # keep wd at least this far above wdMin
         self.ledger = Ledger()
+        self.ledger.sink = self._trace
+        # Actions refused locally (the harness blocks the sandbox autos while a solver runs, to mimic a scored run).
+        self.blocked_actions: set[str] = set()
         self._last = 0.0
         self._alarm_was_on = False
+
+    def _trace(self, kind: str, data: dict) -> None:
+        from microscopy import trace
+
+        module = data.pop("module", "instrument")
+        image = data.pop("image", None)
+        confidence = data.pop("confidence", None)
+        why = data.pop("why", "")
+        trace.get().emit(module, kind, params=data, image=image, confidence=confidence, why=why,
+                         ledger=self.ledger.snapshot(), dose_C=self.ledger.dose_est_C)
 
     # ---- plumbing ---------------------------------------------------------
     def _call(self, name: str, fn, *args, **kwargs):
@@ -107,14 +130,25 @@ class Instrument:
     def readouts(self) -> dict:
         return self._call("readouts", self.s.readouts)
 
+    def controls(self) -> dict:
+        """Current control values (SI): GET /controls."""
+        return self._call("controls", self.s.get)
+
+    def state(self) -> dict:
+        """{"readouts": ..., "controls": ...} in one request."""
+        return self._call("state", self.s.state)
+
     def acquire(self) -> tuple[np.ndarray, dict]:
         img, ro = self._call("acquire", self.s.acquire)
         self._absorb(ro)
         dose = float(ro.get("probeCurrent") or 0.0) * float(ro.get("frameTime") or 0.0)
         self.ledger.images += 1
         self.ledger.dose_est_C += dose
-        self.ledger.log("image", mag=ro.get("mag"), focus=ro.get("focus"), dose=dose)
-        return np.asarray(img, dtype=np.uint16), ro
+        img = np.asarray(img, dtype=np.uint16)
+        st = ro.get("stage") or {}
+        self.ledger.log("acquire", mag=ro.get("mag"), focus=ro.get("focus"), stage_x=st.get("x"), stage_y=st.get("y"),
+                        dose=dose, image=img)
+        return img, ro
 
     # ---- writes -----------------------------------------------------------
     def set(self, **values: Any) -> dict:
@@ -127,6 +161,8 @@ class Instrument:
         return out
 
     def act(self, name: str) -> dict:
+        if name in self.blocked_actions:
+            raise PermissionError(f"action {name!r} is locked in scored runs (blocked by the harness)")
         out = self._call("act", self.s.act, name)
         self.ledger.log("act", name=name)
         return out
