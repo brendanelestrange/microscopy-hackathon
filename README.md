@@ -10,10 +10,11 @@ Autonomous agent for a virtual SEM: **align → locate → measure**, with a con
 2. Clone this repo and `cd` into it
 3. Install everything (Python 3.12 is fetched automatically): `uv sync`
 4. Get **your own** API key. Keys are per person: never share or commit them.
-   - Ask in team chat for the **team name** and **team code**, then:
+   - Team: **boat-crew-2**. Run this with your own name (letters, digits, `-`, `_`):
      ```bash
-     uv run python scripts/register.py --team <TEAM> --operator <your-name> --team-code <TEAM_CODE>
+     uv run python scripts/register.py --team boat-crew-2 --operator <your-name> --team-code cbI7Cg3--ZdegjVe
      ```
+   - The team code lets anyone join our team: keep this repo **private**.
    - This writes `SEMTWIN_URL` and `SEMTWIN_KEY` to `.env` (git-ignored).
    - Already have a key? `cp .env.example .env` and paste it in.
 5. Check it works: `uv run python scripts/smoke.py` → ends with `OK: you're connected.`, saves `runs/smoke.png` and `runs/schema.json` (full control list).
