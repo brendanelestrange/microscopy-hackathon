@@ -1,10 +1,10 @@
 {
  "targets": {
   "um-pic-cladding": {
-   "x": -0.00025,
-   "y": 0.0004,
+   "x": -0.00023564,
+   "y": 0.0004101,
    "by": "brendan",
-   "note": "Claude, sandbox photonic seed 1, 2026-12-15: SiN block centre inside the cladding window, tilt 0, srot=rot=0. Block 23.8x40 um; window ~120x51 um. Position only: no value (height rendering not decoded)."
+   "note": "Claude, fixtures/mini L0 (mag 300, srot=rot=tilt=0): centroid of the SiN block (40x25 um) inside the ~120x60 um cladding window. Replaces the 2026-12-15 sandbox label, which was 17 um off (likely uncleared beam shift). Agrees with Langa's recogniser to <1 um. Position only."
   }
  }
 }
