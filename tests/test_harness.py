@@ -65,3 +65,15 @@ def test_every_challenge_has_a_measure_fov():
     from microscopy.measure import FOV_M
 
     assert set(FOV_M) == set(challenges.challenge_ids())
+
+
+def test_committed_mini_fixtures_run_in_the_harness(tmp_path):
+    from microscopy import config
+
+    root = config.ROOT / "fixtures" / "mini"
+    if not root.exists():
+        pytest.skip("fixtures/mini not present")
+    cases, _ = build_cases("fixtures", specimens=["asic"], challenge_ids=["um-asic-pad"], fixtures_root=root)
+    assert cases
+    row = run_case(cases[0], "align", tmp_path)
+    assert row["error"] is None, row.get("traceback")

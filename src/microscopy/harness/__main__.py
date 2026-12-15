@@ -16,6 +16,7 @@ import json
 import math
 import sys
 import time
+from pathlib import Path
 
 from microscopy import challenges, config
 from microscopy.harness.cases import build_cases
@@ -70,10 +71,11 @@ def main(argv=None) -> int:
     p.add_argument("--challenges", nargs="+", choices=challenges.challenge_ids())
     p.add_argument("--include-holdout", action="store_true", help="final evaluation only: don't tune on these")
     p.add_argument("--images", action="store_true", help="save frames in per-case traces (slower, bigger)")
+    p.add_argument("--fixtures-root", type=Path, help="default fixtures/ (full set); fixtures/mini = committed small set")
     p.add_argument("--out")
     a = p.parse_args(argv)
 
-    cases, skipped = build_cases(a.source, a.specimens, a.seeds, a.challenges, a.include_holdout)
+    cases, skipped = build_cases(a.source, a.specimens, a.seeds, a.challenges, a.include_holdout, a.fixtures_root)
     if skipped:
         print(f"skipping holdout seeds {skipped} (use --include-holdout for the final evaluation)")
     if not cases:
