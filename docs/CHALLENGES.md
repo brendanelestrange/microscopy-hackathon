@@ -1,7 +1,7 @@
 # The 16 challenges: checklist
 
 Human-readable copy of the briefings. Machine-readable source: [`challenges.json`](challenges.json)
-(verified word for word against the live briefing pages, 2026-12-15). Code table: `src/microscopy/challenges.py`.
+(all 16 verified word for word against the live briefing pages, 2026-12-15). Code table: `src/microscopy/challenges.py`.
 
 ## Same for every challenge
 
@@ -35,8 +35,6 @@ Human-readable copy of the briefings. Machine-readable source: [`challenges.json
 | 14 | `um-asic-m2-width` | asic | M2 track width (2nd band from left at zero rotation) | m | 4% | [ ] |
 | 15 | `um-pic-cladding` | photonic | Oxide wall height / SiN waveguide block height in the cladding window, both from the buried oxide | ratio | 4% | [ ] |
 | 16 | `um-asic-m1-width` | asic | M1 track width (1st band from left at zero rotation) | m | 4% | [ ] |
-
-Rows 12 to 16 were not in the pasted briefings of 2026-12-15; they come from the API snapshot.
 
 ## By specimen
 
