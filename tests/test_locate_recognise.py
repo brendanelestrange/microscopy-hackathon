@@ -9,6 +9,7 @@ import math
 
 import numpy as np
 import pytest
+from PIL import Image
 
 from microscopy import challenges, config, locate, measure
 from microscopy.instrument.fake import FakeInstrument
@@ -52,7 +53,7 @@ def test_target_ends_up_inside_the_view_measure_uses(cid):
     assert miss_m(cid, res.answer["x"], res.answer["y"]) < measure.FOV_M[cid] / 2
     stage = inst.readouts()["stage"]
     assert (stage["x"], stage["y"]) == pytest.approx((res.answer["x"], res.answer["y"]))  # left on the target
-    assert inst.ledger.writes - writes == 3
+    assert inst.ledger.writes - writes <= 15  # 3 to get there, 12 to focus
 
 
 @pytest.mark.parametrize("cid", challenges.challenge_ids())
@@ -92,3 +93,16 @@ def test_stitch_places_tiles_where_the_stage_was():
     m = stitch([tile(40), tile(-40)], 1e-6)
     row, col = np.argwhere(m.image > 0.9)[0]
     assert m.to_stage(row, col) == pytest.approx((0.0, -100e-6))
+
+
+def test_metal_window_and_pads_on_the_live_map():
+    """Stage map taken by our own code in the real sandbox (ASIC seed 2, badly out of focus), binned 2x."""
+    img = np.asarray(Image.open(config.ROOT / "tests" / "data" / "live_asic2_map.png")).astype(np.float32) / 255
+    m = StageMap(img, 2 * 1.240234375e-6)
+    # Window read off the map by eye: columns 767 to 920, rows 293 to 625 at full size.
+    for level in (1, 2, 3, 4):
+        hit = find_target(m, challenges.spec(f"um-asic-m{level}-width"))
+        assert hit is not None
+        assert hit.u * 2 == pytest.approx(767 + (level - 0.5) * 153 / 4, abs=6)
+        assert hit.v * 2 == pytest.approx(459, abs=6)
+    assert find_target(m, challenges.spec("um-asic-pad")) is not None

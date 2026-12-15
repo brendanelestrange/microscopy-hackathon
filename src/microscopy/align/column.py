@@ -28,6 +28,7 @@ import numpy as np
 from microscopy import config, trace
 from microscopy.instrument import Instrument
 from microscopy.instrument.panel import parse_panel
+from microscopy.outage import keep_trying
 
 GUN_KNOBS = ("gtX", "gtY", "gsX", "gsY")  # source tilt x/y, source shift x/y
 APERTURE_KNOBS = ("apX", "apY")
@@ -63,11 +64,6 @@ def settled_readouts(inst: Instrument, frame_time_s: float) -> dict:
     return out["readouts"] if "readouts" in out else inst.readouts()
 
 
-def _server_busy(e: Exception) -> bool:
-    """True for "try again later" errors (429 rate limit, 503 busy). Anything else is a real problem."""
-    return getattr(e, "status", None) in (429, 503)
-
-
 class _Search:
     """Tries knob settings, logs every reading, and remembers the best setting so we can always go back to it."""
 
@@ -77,18 +73,19 @@ class _Search:
         self.settle_s = settle_s  # frame time to wait before reading; None = this meter updates at once
         self.sign = 1.0 if highest_wins else -1.0
         self.best_p, self.best = start
-        self.last: np.ndarray | None = self.best_p  # where the knobs are now; None = a write failed, so unknown
+        self.last = self.best_p  # where the knobs are now
 
     def _set(self, p: np.ndarray) -> None:
-        self.last = None
         self.inst.set(**{k: float(v) for k, v in zip(self.knobs, p, strict=True)})
         self.last = p
 
     def probe(self, p: np.ndarray) -> float:
         """Set the knobs to `p` and read the meter there (1 write + 1 read). A missing reading becomes NaN."""
-        self._set(p)
-        ro = self.inst.readouts() if self.settle_s is None else settled_readouts(self.inst, self.settle_s)
-        value = self.read(ro)
+        def set_and_read() -> dict:
+            self._set(p)
+            return self.inst.readouts() if self.settle_s is None else settled_readouts(self.inst, self.settle_s)
+
+        value = self.read(keep_trying(set_and_read, f"{self.meter} reading"))
         value = math.nan if value is None else value
         # Every reading goes in the trace: plotting them shows whether the real meter has the shape we assume.
         trace.emit("align", "probe", params={"meter": self.meter, "reading": value,
@@ -99,26 +96,14 @@ class _Search:
 
     def go_to_best(self) -> None:
         """Leave the knobs on the best setting measured. Skips the write if they are already there."""
-        if self.last is None or not np.array_equal(self.best_p, self.last):
-            self._set(self.best_p)
-
-    def recover(self, e: Exception) -> None:
-        """After an outage: go back to the best setting, ready for another round. Re-raises other errors.
-
-        The client has already retried 5 times by now. If the server is still down, go_to_best() raises too and
-        the stage ends, as it did before.
-        """
-        if not _server_busy(e):
-            raise e
-        self.go_to_best()
-        trace.emit("align", "outage", params={"meter": self.meter, "best": self.best},
-                   why=f"{self.meter}: server was busy; back on the best setting, trying again")
+        if not np.array_equal(self.best_p, self.last):
+            keep_trying(lambda: self._set(self.best_p), f"{self.meter} final setting")
 
 
 def _start(inst: Instrument, knobs: tuple[str, ...], read: Callable[[dict], float | None]
            ) -> tuple[np.ndarray, float] | None:
     """Current knob positions and meter value (one request), or None if either is unavailable."""
-    state = inst.state()
+    state = keep_trying(inst.state, "reading the knobs")
     value = read(state["readouts"])
     if value is None or any(state["controls"].get(k) is None for k in knobs):
         return None
@@ -174,11 +159,7 @@ def align_gun(inst: Instrument) -> float | None:
         if search.best >= config.GUN_GOOD_ENOUGH:
             break
         before = search.best
-        try:
-            _gun_round(search, step)
-        except Exception as e:  # noqa: BLE001 - recover() re-raises everything except a busy server
-            search.recover(e)
-            continue
+        _gun_round(search, step)
         trace.emit("align", "gun_round", params={"round": round_, "before": before, "after": search.best},
                    why=f"gun: beam current {before:.0%} -> {search.best:.0%}")
         if search.best - before < config.GUN_MIN_GAIN:
@@ -219,8 +200,8 @@ def align_to_zero(inst: Instrument, knobs: tuple[str, str], meter: str, good_eno
     if start is None:
         return None
     # The meter may still show an old value, so read it again once it has settled.
-    frame_s = float(inst.readouts().get("frameTime") or 1.0)
-    fresh = read(settled_readouts(inst, frame_s))
+    frame_s = float(keep_trying(inst.readouts, "frame time").get("frameTime") or 1.0)
+    fresh = read(keep_trying(lambda: settled_readouts(inst, frame_s), f"{meter} reading"))
     if fresh is not None:
         start = (start[0], fresh)
     search = _Search(inst, knobs, read, start, meter, highest_wins=False, settle_s=frame_s)
@@ -229,11 +210,7 @@ def align_to_zero(inst: Instrument, knobs: tuple[str, str], meter: str, good_eno
         if search.best <= good_enough:
             break
         before = search.best
-        try:
-            responds = _zero_round(search, step)
-        except Exception as e:  # noqa: BLE001 - recover() re-raises everything except a busy server
-            search.recover(e)
-            continue
+        responds = _zero_round(search, step)
         trace.emit("align", "meter_round",
                    params={"meter": meter, "round": round_, "before": before, "after": search.best},
                    why=f"{meter}: {before:.1f} -> {search.best:.1f} px")
@@ -275,8 +252,8 @@ def align_column(inst: Instrument) -> dict:
     align_gun(inst)
     align_to_zero(inst, APERTURE_KNOBS, "wobble_px", config.WOBBLE_GOOD_ENOUGH_PX)
     align_to_zero(inst, STIG_CENTRE_KNOBS, "stig_shift_px", config.STIG_SHIFT_GOOD_ENOUGH_PX)
-    frame_s = inst.readouts().get("frameTime")
-    meters = parse_panel(settled_readouts(inst, float(frame_s or 1.0)))
+    frame_s = float(keep_trying(inst.readouts, "frame time").get("frameTime") or 1.0)
+    meters = parse_panel(keep_trying(lambda: settled_readouts(inst, frame_s), "final meters"))
     trace.emit("align", "align_column", params=meters,
                why=f"column aligned: gun {meters['gun_pct']} %, wobble {meters['wobble_px']} px, "
                    f"stig shift {meters['stig_shift_px']} px")

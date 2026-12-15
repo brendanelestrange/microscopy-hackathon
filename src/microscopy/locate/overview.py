@@ -17,6 +17,7 @@ import numpy as np
 from microscopy import config, trace
 from microscopy.imaging import pixel_size
 from microscopy.instrument import Instrument
+from microscopy.outage import keep_trying
 
 
 @dataclass
@@ -32,16 +33,16 @@ class StageMap:
 
 def take_overview(inst: Instrument) -> StageMap:
     """Photograph the whole stage (2 writes, 2 images). Leaves the view unrotated and untilted at low mag."""
+    def photograph(stage_y: float) -> tuple[np.ndarray, dict]:
+        # One write sets everything: flat, unrotated, zoomed out. Challenges also start with ~10 um of beam shift
+        # (bsX, bsY), which would offset every position we report, so clear it here.
+        inst.set(srot=0.0, rot=0.0, tilt=0.0, bsX=0.0, bsY=0.0, mag=config.OVERVIEW_MAG, res="1024x768",
+                 stageX=0.0, stageY=stage_y)
+        return inst.acquire()
+
     tiles = []
     for stage_y in (config.OVERVIEW_STAGE_Y_M, -config.OVERVIEW_STAGE_Y_M):
-        if not tiles:
-            # One write does it all: flat, unrotated, zoomed out. Challenges also start with ~10 um of beam
-            # shift (bsX, bsY), which would offset every position we report, so clear it here.
-            inst.set(srot=0.0, rot=0.0, tilt=0.0, bsX=0.0, bsY=0.0, mag=config.OVERVIEW_MAG, res="1024x768",
-                     stageX=0.0, stageY=stage_y)
-        else:
-            inst.move_to(0.0, stage_y)
-        img, ro = inst.acquire()
+        img, ro = keep_trying(lambda y=stage_y: photograph(y), "stage map")
         # Use where the stage says it IS, not where we asked it to go.
         at = ro.get("stage") or {}
         tiles.append((img.astype(np.float32) / 65535.0, float(at.get("x", 0.0)), float(at.get("y", stage_y))))

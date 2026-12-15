@@ -5,7 +5,7 @@ import math
 import numpy as np
 import pytest
 
-from microscopy import align, trace
+from microscopy import align, config, trace
 from microscopy.align.column import parabola_peak_offset, zero_of_distance_meter
 from microscopy.instrument.fake import FakeInstrument, FakeTwinError
 
@@ -90,7 +90,8 @@ def test_recovers_from_an_outage(write):
     assert math.hypot(err["scX"], err["scY"]) < 0.05
 
 
-def test_server_that_stays_down_still_raises():
+def test_server_that_stays_down_still_raises(monkeypatch):
+    monkeypatch.setattr(config, "OUTAGE_PATIENCE_S", 0.05)
     inst = FakeInstrument.for_challenge("um-asic-pad", seed=2)
     break_server(inst, 8, 10_000)
     with pytest.raises(FakeTwinError):

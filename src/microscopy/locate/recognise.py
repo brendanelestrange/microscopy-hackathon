@@ -32,6 +32,7 @@ from microscopy.locate.overview import StageMap
 UM = 1e-6
 MIN_LINE_SCORE = 0.15  # pure noise scores about 0.07, the recorded comb 0.6 and heater 0.4
 MIN_CONTRAST = 5.0  # bright features / noise: an empty map gives 2.3, the recorded maps 10 to 63
+BLOCK_LEVEL = 0.15  # live, the metal window sat at only 0.24 (the pads outshine it) and noise at 0.03
 MIN_BLOCK_M = 120 * UM  # lens and metal window are far bigger; dust clumps are far smaller
 Hit = tuple[float, float, float]  # row, col, score (0..1, higher is a better match; not a probability)
 
@@ -64,18 +65,18 @@ def _px(size_m: float, m: StageMap) -> int:
     return max(round(size_m / m.pixel_m), 1)
 
 
-def bright_mask(m: StageMap) -> np.ndarray:
+def bright_mask(m: StageMap, level: float = 0.35) -> np.ndarray:
     """True where the map is clearly brighter than the empty specimen.
 
-    Most of the map is empty, so its median is the background level. The threshold sits a fixed share of the way
-    from there to the brightest features, which adapts to each specimen's contrast.
+    Most of the map is empty, so its median is the background level. The threshold sits `level` of the way from
+    there to the brightest features, which adapts to each specimen's contrast.
     """
     a = ndimage.gaussian_filter(ndimage.median_filter(m.image, 3), 1.0)  # median removes the speckle
     background, bright = np.percentile(a, (50, 99.8))  # 99.8: a lone pad covers well under 1 % of the map
     noise = 1.4826 * float(np.median(np.abs(a - background)))  # robust standard deviation
     if bright - background < MIN_CONTRAST * noise:
         return np.zeros(a.shape, bool)  # nothing here but noise
-    return a > background + 0.35 * (bright - background)
+    return a > background + level * (bright - background)
 
 
 def find_blobs(mask: np.ndarray, m: StageMap) -> list[Blob]:
@@ -102,7 +103,7 @@ def _solid_rectangles(m: StageMap, min_m: float, max_m: float, min_aspect: float
 def _largest_block(m: StageMap) -> Blob | None:
     """Largest bright region after closing small gaps (so striped or dotted areas count as one block)."""
     size = _px(20 * UM, m)
-    padded = np.pad(bright_mask(m), size)  # padding: closing would otherwise eat into blocks at the map edge
+    padded = np.pad(bright_mask(m, BLOCK_LEVEL), size)  # padding: closing would otherwise eat into blocks at the map edge
     closed = ndimage.binary_closing(padded, np.ones((size, size)))[size:-size, size:-size]
     big = [b for b in find_blobs(closed, m) if min(b.height_m, b.width_m) >= MIN_BLOCK_M]
     return max(big, key=lambda b: b.area_m2, default=None)
@@ -147,7 +148,13 @@ def metal_window(m: StageMap, level: int) -> Hit | None:
     b = _largest_block(m)
     if b is None:
         return None
-    return b.centre[0], b.left + (level - 0.5) / 4 * (b.right - b.left), b.fill
+    # A faint outline runs round the window and can stretch the block. It covers only a little of each column, so
+    # take the width from the columns that are mostly bright.
+    metal = np.flatnonzero(b.mask.mean(axis=0) > 0.5)
+    if metal.size == 0:
+        return None
+    left, width = b.left + metal[0], metal[-1] - metal[0] + 1
+    return b.centre[0], float(left + (level - 0.5) / 4 * width), b.fill
 
 
 def comb(m: StageMap) -> Hit | None:

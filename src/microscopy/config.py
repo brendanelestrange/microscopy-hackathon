@@ -29,6 +29,10 @@ MAX_RPS = 15.0  # server allows 20/s per key; stay under it
 WD_MARGIN_M = 2e-4  # keep stage wd this far above wdMin (touch alarm = -50)
 IMAGE_SHAPE = (768, 1024)  # /image is always this shape, even at reduced scan res
 
+# ---- server outages (outage.py) ------------------------------------------
+OUTAGE_PATIENCE_S = 240.0  # keep repeating one step for this long; a run lasts 600 s, so later is hopeless anyway
+OUTAGE_PAUSE_S = 2.0  # between tries, if the server does not say how long to wait
+
 # ---- align: column (align/column.py) -------------------------------------
 # Knobs run from -1 to 1 (no unit). Bigger steps beat meter rounding; smaller steps follow the curve better.
 GUN_STEP = 0.15  # how far each gun knob is nudged to see which way is up
@@ -42,9 +46,13 @@ METER_MAX_ROUNDS = 3  # 4 writes each (the step halves every round)
 WOBBLE_GOOD_ENOUGH_PX = 0.3  # the panel shows 0.1 px steps
 STIG_SHIFT_GOOD_ENOUGH_PX = 0.1
 
+# ---- align: focus (align/focus.py) ----------------------------------------
+FOCUS_MIN_SIGNIFICANCE = 5.0  # real frames: empty views stay below 1, a pad 1.2 mm out of focus gives 4, in focus 29
+
 # ---- locate: stage map (locate/overview.py) -------------------------------
 OVERVIEW_MAG = 100.0  # lowest the control allows: one frame is 1.27 x 0.95 mm
 OVERVIEW_STAGE_Y_M = 1.4e-4  # frames at +/- this stageY together cover the whole +/-0.6 mm stage
+FOCUS_FOV_M = 120e-6  # view width for focusing on the target: shows a whole pad, so there are edges in view
 
 # ---- harness -------------------------------------------------------------
 # Seeds with seed % HOLDOUT_MODULUS == 0 are held out: nobody tunes on them.
