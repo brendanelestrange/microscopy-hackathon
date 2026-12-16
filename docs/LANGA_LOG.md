@@ -28,9 +28,11 @@ Entries 1 to 3 are commit 6b0d233; entries 4 to 6 came in the next one.
 
 ## Where to find the proof
 
-**Teammates:** the evidence zip (43 MB) is kept out of main so every clone stays small. Get it from the `langa-branch`
-branch: `git show 12a7975:docs/evidence/langa-sandbox-runs.zip > langa-sandbox-runs.zip`, then unzip it into `runs/`, and
-every path below works. (Git ignores `runs/` itself.)
+**Teammates:** the run scripts, `trace.jsonl` and `console.txt` files are in main, in
+`docs/evidence/langa-sandbox-runs/` (read `runs/` below as that folder). The images and frames (43 MB) are kept out of
+main so every clone stays small. For those, get the full zip from the `langa-branch` branch:
+`git show 12a7975:docs/evidence/langa-sandbox-runs.zip > langa-sandbox-runs.zip`, then unzip it into `runs/`, and every
+path below works. (Git ignores `runs/` itself.)
 All of these are unscored sandbox runs.
 
 | Run folder | What it proves | Entry |
@@ -70,7 +72,7 @@ zip**, to keep it small. They are on Langa's laptop; ask if you need them.
 - `uv run pytest` (124 tests pass). Four real sandbox images used by the tests are in `tests/data/`.
 - `uv run python -m microscopy.harness --module all --seeds 1 2 3`. Results land in `runs/harness-...`.
 
-The scripts that made the live runs are in `runs/live-scripts/`. `collect.py` is the current one.
+The scripts that made the live runs are in `docs/evidence/langa-sandbox-runs/live-scripts/` (also `runs/live-scripts/` in the zip). `collect.py` is the current one.
 
 ## Which files changed
 
