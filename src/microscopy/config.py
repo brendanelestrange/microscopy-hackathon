@@ -36,6 +36,31 @@ SUBMIT_RETRY_UNTIL_S = 1800.0  # submit keeps trying; the server ends it with ru
 CONNECT_RETRY_S = 900.0  # opening a sandbox / starting a run (the run clock is not running yet)
 TRANSPORT_RETRY_PAUSE_S = 2.0  # pause after a network error or 502/504 (no Retry-After)
 
+# ---- server outages (outage.py) ------------------------------------------
+OUTAGE_PATIENCE_S = 240.0  # keep repeating one step for this long; a run lasts 600 s, so later is hopeless anyway
+OUTAGE_PAUSE_S = 2.0  # between tries, if the server does not say how long to wait
+
+# ---- align: column (align/column.py) -------------------------------------
+# Knobs run from -1 to 1 (no unit). Bigger steps beat meter rounding; smaller steps follow the curve better.
+GUN_STEP = 0.15  # how far each gun knob is nudged to see which way is up
+GUN_MAX_JUMP = 0.6  # longest single move per knob, so one bad reading can't throw us far off
+GUN_MAX_ROUNDS = 4  # at most 9-10 writes each; the budget is 180 writes per run
+GUN_GOOD_ENOUGH = 0.98  # stop at this share of beam current: more costs time and barely helps the image
+GUN_MIN_GAIN = 0.02  # a round that gains less than this halves the step
+PANEL_SETTLE_MARGIN_S = 0.05  # wait one frame + this before reading a panel meter (instrument time, not a write)
+METER_STEP = 0.2  # first nudge for the aperture and stigmator-centre knobs
+METER_MAX_ROUNDS = 3  # 4 writes each (the step halves every round)
+WOBBLE_GOOD_ENOUGH_PX = 0.3  # the panel shows 0.1 px steps
+STIG_SHIFT_GOOD_ENOUGH_PX = 0.1
+
+# ---- align: focus (align/focus.py) ----------------------------------------
+FOCUS_MIN_SIGNIFICANCE = 5.0  # real frames: empty views stay below 1, a pad 1.2 mm out of focus gives 4, in focus 29
+
+# ---- locate: stage map (locate/overview.py) -------------------------------
+OVERVIEW_MAG = 100.0  # lowest the control allows: one frame is 1.27 x 0.95 mm
+OVERVIEW_STAGE_Y_M = 1.4e-4  # frames at +/- this stageY together cover the whole +/-0.6 mm stage
+FOCUS_FOV_M = 120e-6  # view width for focusing on the target: shows a whole pad, so there are edges in view
+
 # ---- harness -------------------------------------------------------------
 # Seeds with seed % HOLDOUT_MODULUS == 0 are held out: nobody tunes on them.
 # The harness skips them unless you pass --include-holdout (final evaluation only).

@@ -1,0 +1,51 @@
+"""Autofocus: the score on real sandbox images, then the search on the offline microscope."""
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from microscopy import align, config
+from microscopy.align.focus import edge_score
+from microscopy.imaging import sharpness
+from microscopy.instrument.fake import FakeInstrument
+
+PAD = "um-asic-pad"
+
+
+def live(name: str) -> np.ndarray:
+    """Crop of a real sandbox frame (ASIC seed 2, 2026-12-15)."""
+    return np.asarray(Image.open(config.ROOT / "tests" / "data" / f"live_asic2_{name}.png"))
+
+
+def test_score_ranks_real_images_correctly():
+    sharp, blurred, empty = (edge_score(live(n)) for n in ("pad_sharp", "pad_blurred", "empty"))
+    assert sharp[0] > 10 * blurred[0] > 0
+    assert sharp[1] > config.FOCUS_MIN_SIGNIFICANCE
+    assert empty[1] < config.FOCUS_MIN_SIGNIFICANCE  # noise and charging streaks, no specimen detail
+    # The old metric got this backwards, which is why focus went the wrong way live.
+    assert sharpness(live("empty")) > sharpness(live("pad_sharp"))
+
+
+def on_pad(seed: int) -> FakeInstrument:
+    inst = FakeInstrument.for_challenge(PAD, seed=seed, scored=False)
+    t = inst.scene.targets[PAD]
+    inst.set(stageX=t["x"], stageY=t["y"], mag=0.127 / config.FOCUS_FOV_M, srot=0.0, rot=0.0, tilt=0.0)
+    return inst
+
+
+@pytest.mark.parametrize("start_error_m", [-9e-4, -5e-4, 0.0, 3.3e-4, 9e-4])
+def test_finds_focus_from_either_side(start_error_m):
+    inst = on_pad(seed=2)
+    inst.set(focus=inst.s.focus_true() + start_error_m)
+    writes = inst.ledger.writes
+    assert align.autofocus(inst) > 0
+    assert abs(inst.s.errors()["focus"]) < 5e-5
+    assert inst.ledger.writes - writes <= 12
+
+
+def test_empty_view_leaves_focus_alone():
+    inst = on_pad(seed=2)
+    inst.scene.layers = []  # nothing but background and noise
+    inst.set(focus=0.0107)
+    assert align.autofocus(inst) == 0.0
+    assert inst.controls()["focus"] == pytest.approx(0.0107)

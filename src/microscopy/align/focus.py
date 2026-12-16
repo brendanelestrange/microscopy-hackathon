@@ -1,43 +1,101 @@
-"""Autofocus. BASELINE: coarse-to-fine focus sweep maximising a sharpness metric.
+"""Autofocus: find the focus setting that gives the sharpest edges, ignoring noise.
 
-Cost: about 2 x `steps` writes + acquisitions (the challenge budget is 180 actions).
-Owner: beat this on time and writes (e.g. golden-section, fewer frames at reduced res, or
-predict focus from wd), and on accuracy (focus error vs sandbox autoFocus truth).
+WHY the old version failed: it swept 18 focus values and kept the highest "sharpness", but that score counted
+noise as detail. On real images, empty static scored 0.18 and a sharp bond pad 0.06, so it chased static.
+
+HOW this one works:
+1. `edge_score` counts only detail that shows up twice. See its docstring.
+2. The score against focus has one peak, so a coarse sweep brackets it and two finer rounds home in.
+3. If the view has no detail at all, it says so and leaves the focus alone instead of guessing.
+
+It needs something to focus ON, so run it on a target (locate does), not on an empty view.
 """
 
 from __future__ import annotations
 
 import numpy as np
+from scipy import ndimage
 
-from microscopy import trace
-from microscopy.imaging import sharpness
+from microscopy import config, trace
+from microscopy.align.column import parabola_peak_offset
 from microscopy.instrument import Instrument
+from microscopy.outage import keep_trying
 
 FOCUS_MIN, FOCUS_MAX = 0.0015, 0.04  # control range [m]
+EDGE_SIGMA_PX = 2.0  # smoothing along each line before taking the slope
 
 
-def sweep(inst: Instrument, centre: float, span: float, steps: int, metric: str = "tenengrad") -> tuple[float, float]:
-    """Try `steps` focus values in centre +/- span; leave focus at the best one. Returns (focus, score)."""
-    best_f, best_s = centre, -np.inf
-    for f in np.linspace(centre - span, centre + span, steps):
-        f = float(np.clip(f, FOCUS_MIN, FOCUS_MAX))
-        inst.set(focus=f)
-        img, _ = inst.acquire()
-        s = sharpness(img, metric)
-        trace.emit("align", "focus_step", params={"focus": f, "score": s})
-        if s > best_s:
-            best_f, best_s = f, s
-    inst.set(focus=best_f)
-    return best_f, float(best_s)
+def edge_score(img: np.ndarray) -> tuple[float, float]:
+    """(score, significance): how sharp the real edges are, and how sure we are that there are any.
+
+    Split the image into two "twins" made from different scan lines, and multiply their slopes. A real edge has
+    the same slope in both, so it adds up. Noise differs between them, so it averages to zero.
+
+    Only left-right slopes are used: charging paints whole rows bright, which looks like a top-bottom edge but
+    changes nothing along the row. The cost is that purely horizontal lines are invisible to this score.
+    significance = score / its own random error; pure noise gives about 0 +/- 1.
+    """
+    a = np.asarray(img, dtype=np.float32)
+    lo, hi = np.percentile(a, (0.5, 99.5))
+    a = np.clip(a, lo, hi)  # single hot pixels must not dominate
+    # Groups of 4 rows: first 2 to one twin, last 2 to the other. At res 512x384 the server doubles every row,
+    # so neighbouring rows can be the same scan line; pairs keep the twins independent. (Not valid below 512.)
+    rows = a[: a.shape[0] // 4 * 4].reshape(-1, 4, a.shape[1])
+    slopes = [ndimage.gaussian_filter1d(twin.mean(axis=1), EDGE_SIGMA_PX, axis=1, order=1)
+              for twin in (rows[:, :2], rows[:, 2:])]
+    product = slopes[0] * slopes[1]
+    score = float(product.mean())
+    independent = product.size / (2 * np.sqrt(np.pi) * EDGE_SIGMA_PX)  # smoothing makes neighbours correlated
+    return score, score / max(float(product.std()) / np.sqrt(independent), 1e-12)
 
 
-def autofocus(inst: Instrument, span: float = 1e-3, steps: int = 9, refine: int = 1,
-              metric: str = "tenengrad") -> float:
-    """Set the sharpest focus; return its sharpness score (public API, used by locate/measure)."""
-    f0 = float(inst.readouts()["focus"])
-    f, s = sweep(inst, f0, span, steps, metric)
-    for _ in range(refine):
-        span = 2 * span / (steps - 1)
-        f, s = sweep(inst, f, span, steps, metric)
-    trace.emit("align", "autofocus", params={"focus": f, "score": s, "start": f0}, why=f"best {metric} in sweep")
-    return s
+def _peak(focuses: list[float], scores: list[float]) -> float:
+    """Focus at the peak, calculated from the best reading and its two neighbours.
+
+    Blur grows with the distance from focus, and an edge's score falls as 1 / blur. So 1 / score^2 is a parabola
+    in focus; its lowest point is the answer, even when that lies between the readings.
+    """
+    i = int(np.clip(np.argmax(scores), 1, len(scores) - 2))
+    floor = max(scores) * 1e-3  # far from focus the score can be zero or negative
+    left, mid, right = (-(max(scores) / max(scores[j], floor)) ** 2 for j in (i - 1, i, i + 1))
+    step = focuses[i + 1] - focuses[i]
+    return focuses[i] + float(np.clip(parabola_peak_offset(left, mid, right, step), -step, step))
+
+
+def autofocus(inst: Instrument, span: float = 1e-3, steps: int = 5, refine: int = 2) -> float:
+    """Focus on the current view; returns the edge score (public API, used by locate and the agent).
+
+    Tries `steps` values over start +/- span, then `refine` rounds of 3 around the peak, each 4x finer.
+    Default: 11 images. Leaves the focus where it was if there is nothing to focus on.
+    """
+    start = float(keep_trying(inst.readouts, "reading the focus")["focus"])
+
+    def look(f: float) -> tuple[float, float]:
+        def set_and_image() -> np.ndarray:
+            inst.set(focus=f)
+            return inst.acquire()[0]
+
+        img = keep_trying(set_and_image, "focus image")
+        score, sure = edge_score(img)
+        trace.emit("align", "focus_step", params={"focus": f, "score": score, "significance": sure})
+        return score, sure
+
+    centre, half = start, span
+    best_sure = -np.inf
+    for round_ in range(refine + 1):
+        n = max(steps, 3) if round_ == 0 else 3
+        focuses = [float(f) for f in np.clip(np.linspace(centre - half, centre + half, n), FOCUS_MIN, FOCUS_MAX)]
+        looks = [look(f) for f in focuses]
+        scores = [s for s, _ in looks]
+        best_sure = max(best_sure, *(sure for _, sure in looks))
+        if best_sure < config.FOCUS_MIN_SIGNIFICANCE:
+            keep_trying(lambda: inst.set(focus=start), "restoring the focus")
+            trace.emit("align", "autofocus", params={"focus": start, "significance": best_sure},
+                       why="nothing in view to focus on: left the focus unchanged")
+            return 0.0
+        centre = _peak(focuses, scores)
+        half = (focuses[1] - focuses[0]) / 4
+    keep_trying(lambda: inst.set(focus=centre), "setting the focus")
+    trace.emit("align", "autofocus", params={"focus": centre, "score": max(scores), "start": start},
+               why=f"moved {(centre - start) * 1e6:+.0f} um to the sharpest edges")
+    return float(max(scores))

@@ -1,7 +1,8 @@
-"""Search strategy. BASELINE: raster the whole stage at low mag, go to the most structured spot.
+"""Old search strategy, kept for comparison (solve() now uses overview.py + recognise.py).
 
-Cost: 1 + nx*ny + 1 writes (default 14). Owner: beat it on position error, writes and time
-(e.g. spiral from the start position, coarse-to-fine zoom, specimen layout priors per TargetSpec).
+BASELINE: raster the whole stage at low mag, go to the most structured spot.
+
+Cost: 1 + nx*ny + 1 writes (default 14).
 """
 
 from __future__ import annotations

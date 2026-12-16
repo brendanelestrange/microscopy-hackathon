@@ -23,6 +23,9 @@ class StubSession:
     def get(self):
         return {"focus": self.ro["focus"]}
 
+    def state(self):
+        return {"readouts": self.readouts(), "controls": self.get()}
+
     def acquire(self):
         return np.zeros((768, 1024), np.uint16), dict(self.ro)
 
