@@ -2,7 +2,7 @@
 # One-time setup on an ISAAC LOGIN node (it has internet; compute nodes usually do not).
 #   bash segmentation/isaac/setup.sh /path/to/SAM-full-training-for-google-drive-*.zip
 # Run from the repo root. Safe to rerun: finished steps are skipped.
-set -euo pipefail
+set -eo pipefail  # no -u: conda activate scripts read unset variables
 ZIP=${1:?give the path to the SAM-full-training Google Drive zip}
 export MICROSAM_CACHEDIR=${MICROSAM_CACHEDIR:-$HOME/.cache/micro_sam}
 

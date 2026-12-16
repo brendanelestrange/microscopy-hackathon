@@ -12,7 +12,7 @@
 #SBATCH --mem=64G
 #SBATCH --time=10:00:00
 #SBATCH --output=runs/sam/slurm-%j.out
-set -euo pipefail
+set -eo pipefail  # no -u: conda activate scripts read unset variables
 NAME=${1:?test or a run name}; shift
 cd "${SLURM_SUBMIT_DIR:-.}"
 export MICROSAM_CACHEDIR=${MICROSAM_CACHEDIR:-$HOME/.cache/micro_sam}
