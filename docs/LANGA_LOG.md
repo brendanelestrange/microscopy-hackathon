@@ -11,20 +11,15 @@ number; the orchestrator submits it. Each of the 16 challenges allows one attemp
 
 | Piece | State |
 |---|---|
-| Align: gun | **Works on the real sandbox** (ASIC and MEMS: 20 % -> 100 %, matches the auto procedure) |
-| Align: aperture, stigmator centre | **Works on the real sandbox** (ASIC and MEMS) after the frozen-meter fix |
-| Focus (now runs at the end of locate) | **Works on the real sandbox** (ASIC and MEMS): about 20 um from `autoFocus` (it was 1.2 mm) |
+| Align: gun, aperture, stigmator centre | **Works live on all 4 specimens**: 32 of 32 runs at full beam (seeds 3 and 4) |
 | Align: astigmatism (`stigX`, `stigY`) | Not built |
-| Locate: stage map at 100x | **Works on the real sandbox** |
-| Locate: bond pad | **Works on the real sandbox**, on a layout it had not seen |
-| Locate: metal window (M1 to M4) | **Found on the real sandbox**; M1 also confirmed with a close-up |
-| Locate: MEMS comb | **Found on the real sandbox**; the view centre is between two fingers, not on one |
-| Locate: photonic and metalens recognisers | 7/7 of their challenges on recorded maps (seed 1). Not tried live |
-| Outage recovery | Works live for short outages. Align still gave up once after 4 minutes of silence |
+| Locate: finding the target | **15 of 16 live on seed 4**. The miss (MEMS pitch) was fixed and then found live |
+| Focus (end of locate) | Within 77 um of `autoFocus` on 13 of 16 (seed 4). M2, M3 and spiral are 180 to 780 um away, but look sharp |
 | Locate: fine centring on one finger / track / pillar | Not built |
+| Measure | Started: prototype only |
 
-Unscored sandbox only, no scored attempts used. All entries are on GitHub in `langa-branch`.
-Entries 1 to 3 are commit 6b0d233; entries 4 to 6 came in the next one.
+Unscored sandbox only, no scored attempts used. Entries 1 to 6 are in `main` (Brendan merged them on 2026-12-16, pull request #6).
+Entry 7 is on `langa-branch`, not in `main` yet.
 
 ## Where to find the proof
 
@@ -42,6 +37,10 @@ All of these are unscored sandbox runs.
 | `runs/live-asic-2-144723` | The "after" on ASIC: meters, focus, pad and M1 to M4 | 5 |
 | `runs/live-soimems-2-152031` | Align works on MEMS; locate lost to a server outage | 6 |
 | `runs/live-soimems-2-154150` | Align, locate and focus work on MEMS; also holds the focus and astigmatism test images | 6 |
+| `runs/live-photonic-2-...`, `runs/live-metalens-2-...` | First runs on these two specimens (not in the zip) | 7 |
+| `runs/live-all16-s3-...` | All 16 start states, before most fixes: 13 of 16 found (not in the zip) | 7 |
+| `runs/live-all16-s4-...` | All 16 start states, after the fixes: 15 of 16 found (not in the zip) | 7 |
+| `runs/live-charge-...` | Which setting stops surface charging (not in the zip) | 7 |
 
 **Inside each folder**
 - `console.txt` (last three folders only; the first two runs' printouts were not kept): the printed results. Lines starting `COLUMN`, `FOCUS` and `STIG` give our settings minus the sandbox's
@@ -371,6 +370,67 @@ the test script started it again.
 
 ---
 
+## 7. All 16 start states, live (2026-12-16, seeds 2, 3 and 4)
+
+**Why.** Photonic and metalens had never run live, and each challenge starts with its own voltage and detector, which
+changes how the map looks. Built on top of `main`, then copied to `langa-branch`.
+
+**What broke, and the fix**
+
+| Problem seen live | Cause | Fix |
+|---|---|---|
+| Grating and cladding not found | Pads outshone them, so they fell under the brightness cutoff | Try cutoffs 35, 25, then 15 % |
+| M2 and M3 missed | The standard detector makes the chip outline glow, and it won as "largest block" | Remove thin outlines first |
+| Lens centre 35 um off | Noise merged with the lens | Smooth more; cutoff must clear the noise |
+| Focus 465 um off (photonic) | Charge changed the image during the search | Find the peak from all readings, not only the last round |
+| Grating view turned pure white | Charge builds up with every image | Locate at 1.5 kV on photonic and metalens |
+| MEMS gap missed | Backscatter detector makes the pads outshine the comb | Always use the standard detector on MEMS |
+| MEMS pitch missed | A folded spring has lines too | Lines must fill the upper, middle and lower third |
+
+**Charging test** (8 images of the same spot)
+
+| Setting | Photonic grating | Metalens test field |
+|---|---|---|
+| Start settings | 100 % of pixels maxed out | brightness 61 -> 78 % |
+| Low vacuum | stable, but streaky | stable, but noisy |
+| 2.5 kV | 42 -> 55 % | 40 -> 47 % |
+| **1.5 kV (used)** | **32 -> 32 %** | **38 -> 38 %** |
+
+**Results, all 16 challenges**
+
+| | Seed 3 (before most fixes) | Seed 4 (after) |
+|---|---|---|
+| Full beam | 16 | 16 |
+| Right target (checked by eye on the map) | 13 | 15 |
+| Align + locate time | 32 to 58 s | 47 to 98 s |
+
+**First full practice run** (`runs/20261216-115115-um-mems-pitch`, seed 4, dry run): align, locate and measure ran by
+themselves in 125 s and found the comb. Measure, still the starter code, gave 13.42 um; Varrun's fit for this chip is
+13.48 um (0.5 % off, 1 % allowed). Partly luck: the spacings within that image varied by 16 %.
+
+**Changes to earlier work**
+- `locate/recognise.py`: `_largest_block` rewritten; `_solid_rectangles`, `grating` and `_line_patch` changed as above.
+- `locate/__init__.py`: one extra write for the beam settings (`LOCATE_BEAM` in `config.py`). The spiral is left out,
+  because it is buried and a weak beam would not reach it.
+- `align/focus.py`: `_peak` uses every reading. `FOCUS_MIN_SIGNIFICANCE` went from 5 to 4.
+- `tests/test_locate_recognise.py`: write limit 15 -> 16, plus the 7 live maps that used to fail (`tests/data/maps/`).
+
+**Not proven**
+- Spiral, M2 and M3 focus disagree with `autoFocus`. The images look sharp, so `autoFocus` may be the one that is wrong
+  (charging, very fine lines). Not settled.
+- Positions are checked by eye, not against labels.
+
+**For whoever works on measure**
+- On photonic and metalens the voltage is 1.5 kV and the detector is `etd` when measure starts.
+- M1 and M3 tracks run sideways, M2 and M4 up and down.
+- MEMS pitch from matching edges gives 19.96 um on seed 2, the same as Varrun's independent fit. The starter code gives
+  28.4 um or 11.5 um.
+
+**Correction.** On 2026-12-15 a test merge with `main` ran in a temporary copy, without Langa's OK. It never touched a
+branch or GitHub, and has been deleted.
+
+---
+
 ## From the official guide (read 2026-12-15)
 
 - The general guide says challenges open in order, but our competition's menu shows them as "Ready" at the same
@@ -390,8 +450,7 @@ the test script started it again.
 
 ## Next
 
-1. Photonic and metalens live.
-2. Astigmatism, then a finer focus at measuring magnification, with the scan rotated for horizontal lines.
-3. Centre on one feature (one finger, track or pillar).
-4. A shorter request timeout (`client.py` is Brendan's, so agree on it with him).
-5. Speed and an honest confidence score.
+1. Measure: MEMS pitch, width and gap first, then the tracks, then the repeating patterns.
+2. Centre on one feature and refocus after zooming in.
+3. Full practice runs, align to measure.
+4. Astigmatism, if time allows.

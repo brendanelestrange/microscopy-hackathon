@@ -49,3 +49,12 @@ def test_empty_view_leaves_focus_alone():
     inst.set(focus=0.0107)
     assert align.autofocus(inst) == 0.0
     assert inst.controls()["focus"] == pytest.approx(0.0107)
+
+
+def test_one_round_spoiled_by_charging_does_not_lose_the_peak():
+    """Real readings from photonic seed 2: the middle three came after surface charge had changed the image."""
+    from microscopy.align.focus import _peak
+
+    focus_um = [9510.8, 10010.8, 10510.8, 11010.8, 11510.8, 11096.6, 11221.6, 11346.6]
+    scores = [1240, 5036, 13717, 84036, 41444, 24650, 37755, 59018]
+    assert abs(_peak([f * 1e-6 for f in focus_um], scores) * 1e6 - 10913) < 60  # 10913: the sandbox autofocus

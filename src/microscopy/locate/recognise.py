@@ -30,8 +30,9 @@ from microscopy.locate.detect import Candidate
 from microscopy.locate.overview import StageMap
 
 UM = 1e-6
-MIN_LINE_SCORE = 0.15  # pure noise scores about 0.07, the recorded comb 0.6 and heater 0.4
+MIN_LINE_SCORE = 0.10  # live combs and heaters score 0.16 to 0.65; pure noise must stay below this (see tests)
 MIN_CONTRAST = 5.0  # bright features / noise: an empty map gives 2.3, the recorded maps 10 to 63
+DIM_LEVELS = (0.35, 0.25, 0.15)  # brightness cutoffs to try in turn: bright pads or wires can outshine the target
 BLOCK_LEVEL = 0.15  # live, the metal window sat at only 0.24 (the pads outshine it) and noise at 0.03
 MIN_BLOCK_M = 120 * UM  # lens and metal window are far bigger; dust clumps are far smaller
 Hit = tuple[float, float, float]  # row, col, score (0..1, higher is a better match; not a probability)
@@ -93,19 +94,36 @@ def find_blobs(mask: np.ndarray, m: StageMap) -> list[Blob]:
 
 def _solid_rectangles(m: StageMap, min_m: float, max_m: float, min_aspect: float, max_aspect: float) -> list[Blob]:
     """Filled rectangles in a size range. aspect = width / height."""
-    # Opening wipes out thin lines, so a pad still counts when a wire or frame touches it.
-    mask = ndimage.binary_opening(bright_mask(m), np.ones((_px(6 * UM, m),) * 2))
-    return [b for b in find_blobs(mask, m)
-            if min_m <= b.height_m <= max_m and min_m <= b.width_m <= max_m
-            and min_aspect <= b.width_m / b.height_m <= max_aspect and b.fill > 0.85]
+    for level in DIM_LEVELS:
+        # Opening wipes out thin lines, so a pad still counts when a wire or frame touches it.
+        mask = ndimage.binary_opening(bright_mask(m, level), np.ones((_px(6 * UM, m),) * 2))
+        found = [b for b in find_blobs(mask, m)
+                 if min_m <= b.height_m <= max_m and min_m <= b.width_m <= max_m
+                 and min_aspect <= b.width_m / b.height_m <= max_aspect and b.fill > 0.85]
+        if found:
+            return found
+    return []
 
 
 def _largest_block(m: StageMap) -> Blob | None:
-    """Largest bright region after closing small gaps (so striped or dotted areas count as one block)."""
+    """Largest solid bright region: the lens or the metal window. Striped or dotted areas count as one block.
+
+    Each step is there because a live map broke a simpler version:
+    - smooth strongly: fine detail doesn't matter at this size, and on noisy maps the lens merged with the noise
+    - cutoff also clear of the noise, not only a share of the brightest features
+    - open with a 40 um square: with the standard detector the chip's outline glows, and it "won" as the largest block
+    """
+    a = ndimage.gaussian_filter(ndimage.median_filter(m.image, 3), _px(4 * UM, m))
+    background, bright = np.percentile(a, (50, 99.8))
+    noise = 1.4826 * float(np.median(np.abs(a - background)))
+    if bright - background < MIN_CONTRAST * noise:
+        return None
+    mask = a > background + max(BLOCK_LEVEL * (bright - background), 4 * noise)
     size = _px(20 * UM, m)
-    padded = np.pad(bright_mask(m, BLOCK_LEVEL), size)  # padding: closing would otherwise eat into blocks at the map edge
-    closed = ndimage.binary_closing(padded, np.ones((size, size)))[size:-size, size:-size]
-    big = [b for b in find_blobs(closed, m) if min(b.height_m, b.width_m) >= MIN_BLOCK_M]
+    padded = np.pad(mask, 2 * size)  # padding: closing would otherwise eat into blocks at the map edge
+    solid = ndimage.binary_opening(ndimage.binary_closing(padded, np.ones((size, size))), np.ones((2 * size, 2 * size)))
+    solid = solid[2 * size:-2 * size, 2 * size:-2 * size]
+    big = [b for b in find_blobs(solid, m) if min(b.height_m, b.width_m) >= MIN_BLOCK_M and b.fill > 0.5]
     return max(big, key=lambda b: b.area_m2, default=None)
 
 
@@ -121,7 +139,11 @@ def _line_patch(m: StageMap, horizontal: bool, height_m: float, width_m: float) 
     a = np.clip((a - lo) / max(hi - lo, 1e-9), 0, 1)
     down, across = np.abs(ndimage.sobel(a, axis=0)), np.abs(ndimage.sobel(a, axis=1))
     lines = down - across if horizontal else across - down
-    score = ndimage.uniform_filter(np.clip(lines, -1, 1), (_px(height_m, m), _px(width_m, m)), mode="constant")
+    # Score the upper, middle and lower third of the window separately and keep the worst. A comb has lines all the
+    # way down; the folded springs beside it fill only one third, and once beat a faint comb on a live map.
+    third = _px(height_m / 3, m)
+    parts = ndimage.uniform_filter(np.clip(lines, -1, 1), (third, _px(width_m, m)), mode="constant")
+    score = np.min([ndimage.shift(parts, (d, 0), order=0) for d in (-third, 0, third)], axis=0)
     best = float(score.max())
     if best < MIN_LINE_SCORE:
         return None
@@ -167,17 +189,20 @@ def heater(m: StageMap) -> Hit | None:
 
 def grating(m: StageMap) -> Hit | None:
     """The coupler is a wedge that narrows into a waveguide; the grating teeth are at its WIDE end."""
-    mask = ndimage.binary_opening(bright_mask(m), np.ones((_px(4 * UM, m),) * 2))
 
     def ends(b: Blob) -> tuple[int, int]:
         """Bright pixels in the left and right third."""
         third = b.mask.shape[1] // 3
         return int(b.mask[:, :third].sum()), int(b.mask[:, -third:].sum())
 
-    wedges = [b for b in find_blobs(mask, m)
-              if 50 * UM <= b.width_m <= 250 * UM and 8 * UM <= b.height_m <= 50 * UM
-              and b.width_m > 3 * b.height_m and max(ends(b)) > 1.5 * min(ends(b))]  # one end clearly wider
-    if not wedges:
+    for level in DIM_LEVELS:
+        mask = ndimage.binary_opening(bright_mask(m, level), np.ones((_px(4 * UM, m),) * 2))
+        wedges = [b for b in find_blobs(mask, m)
+                  if 50 * UM <= b.width_m <= 250 * UM and 8 * UM <= b.height_m <= 50 * UM
+                  and b.width_m > 3 * b.height_m and max(ends(b)) > 1.5 * min(ends(b))]  # one end clearly wider
+        if wedges:
+            break
+    else:
         return None
     b = max(wedges, key=lambda w: w.area_m2)
     left, right = ends(b)

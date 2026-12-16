@@ -54,11 +54,21 @@ WOBBLE_GOOD_ENOUGH_PX = 0.3  # the panel shows 0.1 px steps
 STIG_SHIFT_GOOD_ENOUGH_PX = 0.1
 
 # ---- align: focus (align/focus.py) ----------------------------------------
-FOCUS_MIN_SIGNIFICANCE = 5.0  # real frames: empty views stay below 1, a pad 1.2 mm out of focus gives 4, in focus 29
+FOCUS_MIN_SIGNIFICANCE = 4.0  # real frames: empty views stay below 1, a pad 1.2 mm out of focus gives 4, in focus 29
 
 # ---- locate: stage map (locate/overview.py) -------------------------------
 OVERVIEW_MAG = 100.0  # lowest the control allows: one frame is 1.27 x 0.95 mm
 OVERVIEW_STAGE_Y_M = 1.4e-4  # frames at +/- this stageY together cover the whole +/-0.6 mm stage
+# Beam settings locate switches to, because challenges start with very different voltages and detectors.
+# photonic, metalens: their surface is an insulator and charges up. Live at 6.5 kV, the grating view was pure white
+# after 5 images; at 1.5 kV the brightness did not move at all in 8 images, and the column stayed aligned.
+# soimems: the backscatter detector makes the metal pads outshine the comb, so always use the standard one.
+LOCATE_BEAM = {
+    "photonic": {"hv": 1500.0, "detector": "etd"},
+    "metalens": {"hv": 1500.0, "detector": "etd"},
+    "soimems": {"detector": "etd"},
+}
+LOCATE_KEEP_BEAM = ("um-pic-spiral-pitch",)  # the spiral is buried: a weak beam would not reach it
 FOCUS_FOV_M = 120e-6  # view width for focusing on the target: shows a whole pad, so there are edges in view
 
 # ---- harness -------------------------------------------------------------

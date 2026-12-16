@@ -40,10 +40,13 @@ def _busiest_spot(stage_map: StageMap) -> Candidate:
 def solve(inst: Instrument, briefing: Briefing) -> Result:
     """Answer: {"x": metres, "y": metres}. Map the stage, recognise the target by shape, drive there, focus.
 
-    3 writes to get there and about 12 to focus. Focusing happens here because the target is the first place with
+    Up to 4 writes to get there and about 12 to focus. Focusing happens here because the target is the first place with
     edges to focus on, and measure does not focus by itself.
     """
     spec = spec_for(briefing)
+    beam = {} if spec.challenge_id in config.LOCATE_KEEP_BEAM else config.LOCATE_BEAM.get(spec.specimen, {})
+    if beam:
+        keep_trying(lambda: inst.set(**beam), "beam settings for locating")
     stage_map = take_overview(inst)
     found = find_target(stage_map, spec)
     best = found or _busiest_spot(stage_map)
