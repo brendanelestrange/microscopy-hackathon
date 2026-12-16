@@ -13,6 +13,7 @@ from __future__ import annotations
 import copy
 import itertools
 import json
+import os
 import time
 from pathlib import Path
 from typing import Any, Protocol
@@ -37,8 +38,13 @@ class AnthropicLLM:
     def __init__(self, model: str = config.LLM_MODEL, effort: str = config.LLM_EFFORT, fast: bool = config.LLM_FAST,
                  max_tokens: int = config.LLM_MAX_TOKENS, fallbacks: bool = True):
         import anthropic
+        from dotenv import load_dotenv
 
-        self.client = anthropic.Anthropic()  # ANTHROPIC_API_KEY or an `ant auth login` profile
+        load_dotenv()  # ANTHROPIC_API_KEY may live in .env (README); an exported variable wins
+        # A key not scoped to one workspace needs the workspace id on every request (else 400).
+        ws = os.environ.get("ANTHROPIC_WORKSPACE_ID")
+        headers = {"anthropic-workspace-id": ws} if ws else None
+        self.client = anthropic.Anthropic(default_headers=headers)  # ANTHROPIC_API_KEY or `ant auth login`
         self.model, self.effort, self.fast, self.max_tokens, self.fallbacks = model, effort, fast, max_tokens, fallbacks
 
     def create(self, *, system: list[dict], tools: list[dict], messages: list[dict]) -> dict:
