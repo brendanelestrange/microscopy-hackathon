@@ -3,7 +3,8 @@
 Labels every pixel of a virtual-SEM image with the structure it belongs to, so the pipeline can find what to measure.
 It is meant to find features; the measured number should still come from a sub-pixel edge fit.
 
-**State (2026-12-16):** trial model for **soimems only**. Photonic, asic and metalens are not trained yet.
+**State (2026-12-16):** there is a trial model for **soimems only** (table below). Recordings, masks and training code for
+all four specimens are ready; the full model still has to be trained: see [TRAINING.md](TRAINING.md).
 
 | Number in mask | Class | Score on unseen seed 7 (IOU, 1.0 = perfect) |
 |---|---|---|
@@ -16,15 +17,15 @@ It is meant to find features; the measured number should still come from a sub-p
 **Known limits**
 
 - Finger types get mixed up in noisy images, or when only a sliver of the body or anchor is in view.
-- Tested only on generated frames (clean recordings that were cropped, rotated and made noisy). Not tested on tilted
-  views or on images recorded at the real challenge settings.
+- On 12 sandbox images tilted as in the challenges the fingers score 0.64-0.67, body and anchor 0.95-0.96. Those images
+  were sharp; misaligned ones, as at a challenge start, are only covered by generated frames.
 - Trained on 1024x768 frames that are 60-220 um wide. Expect worse results outside that range.
 
 ## Use the model
 
 1. Get `sam-vitb-soimems-trial.pt` (359 MB, too big for git) from the team's Google Drive: ask Varrun.
 2. Install the model software once, in its own environment:
-   `conda create -y -n microsam -c conda-forge --override-channels python=3.11 micro_sam=1.9.1`
+   `conda env create -f segmentation/environment.yml`
 3. From the repo root:
 
 ```bash
@@ -39,7 +40,7 @@ looks almost black). The first run also downloads the original SAM weights. No A
 ```python
 from microscopy.segment.predict import load, predict
 model, classes = load("sam-vitb-soimems-trial.pt")
-mask = predict(model, image)               # image: 2-D uint16 or uint8 array
+mask = predict(model, image, "soimems")    # image: 2-D uint16 or uint8 array; name the specimen
 anchor = mask == classes["anchor"]
 ```
 
@@ -47,32 +48,25 @@ anchor = mask == classes["anchor"]
 
 | File | Used for |
 |---|---|
+| `segmentation/TRAINING.md` | Step-by-step: train, debug and test the full model |
+| `segmentation/environment.yml` | The model software |
 | `src/microscopy/segment/predict.py` | Run the model on images |
-| `src/microscopy/segment/train.py` | Fine-tune the model |
+| `src/microscopy/segment/train.py` | Fine-tune SAM on one or more specimens |
 | `src/microscopy/segment/evaluate.py` | Score a model on unseen seeds |
-| `src/microscopy/segment/geometry.py`, `crops.py` | Masks and training frames |
-| `scripts/scout.py` | Record images in the sandbox from a shot list (needs an API key) |
-| `scripts/fit_soimems.py` | Draft a soimems geometry file by measuring edges; check the overlays by eye |
-| `scripts/make_masks.py` | Turn a geometry file into masks and coloured overlays |
+| `src/microscopy/segment/geometry.py` | Outlines in micrometres -> mask for any view |
+| `src/microscopy/segment/crops.py` | Makes the training frames: crop, rotate, tilt, blur, noise |
+| `src/microscopy/segment/fingers.py` | Experiment: corrects finger types by rule. Not used by `predict.py`: it hurt on noisy frames |
 | `scripts/train_supervised.py` | Unattended training: restarts after a crash or freeze |
 | `scripts/watch_training.sh` | Reports when an unattended run ends or needs help |
-| `segmentation/geometry/soimems-<seed>.json` | Structure outlines for one seed, in micrometres |
+| `scripts/test_real_views.py` | Score a model on tilted soimems sandbox images |
+| `scripts/scout.py`, `scripts/record_all.sh` | Record images in the sandbox from shot lists (needs an API key) |
+| `scripts/fit_<specimen>.py` | Draft a geometry file by measuring edges; check the overlays by eye |
+| `scripts/make_masks.py` | Turn a geometry file into masks and coloured overlays |
+| `segmentation/geometry/<specimen>-<seed>.json` | Structure outlines for one seed, checked by eye |
 | `segmentation/geometry/soimems-guess.json` | Rough starting positions for `fit_soimems.py` |
-| `segmentation/shots/soimems-find.json` | Shot list: wide views used to aim |
-| `segmentation/shots/soimems-train.json` | Shot list: the 96 training recordings |
-| `segmentation/shots/shots1-3.json` | Shot lists: first scouting of all four specimens |
-
-Seeds: 1-4 train, 6 validation, 7 test. Seeds divisible by 5 are the team's holdout and are never used here.
-
-## Train again
-
-Put the recordings in `runs/sam/train/soimems/<seed>/` (zip on the Drive, or record them again with `scout.py`), then:
-
-```bash
-python scripts/train_supervised.py --name my-run --minutes 480 --train-seeds 1 2 3 4 --val-seeds 6 --workers 2
-python -m microscopy.segment.evaluate runs/sam/models/my-run/best.pt --seeds 7
-```
-
-The trial took 8 hours on an Apple M5 with 16 GB. On an NVIDIA machine add `--device cuda` (not tried yet).
+| `segmentation/shots/<specimen>-train.json` | Shot lists: the training recordings |
+| `segmentation/shots/soimems-find.json`, `other-find.json` | Shot lists: wide views used to aim |
+| `segmentation/shots/soimems-tilt-calibration.json`, `soimems-challenge-like.json` | Shot lists: tilt rule and tilt test |
+| `segmentation/shots/other-charging-test.json`, `shots1-3.json` | Shot lists: charging test and first scouting |
 
 How it was made, checks and full results: [docs/SAM_LOG.md](../docs/SAM_LOG.md).

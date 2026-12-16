@@ -78,14 +78,15 @@ def make_frame(geo: dict, sources: list[tuple[np.ndarray, dict]], level: str, rn
         hfw = math.exp(rng.uniform(*np.log(HFW_UM)))
         if hfw > 0.9 * sw or hfw / W < sp / MAX_UPSAMPLE:
             continue
-        x0, y0 = -ro["stage"]["x"] * 1e6, -ro["stage"]["y"] * 1e6
+        sx, sy = geo.get("shifts", {}).get(ro.get("name"), (0.0, 0.0))  # measured movement of this picture, um
+        x0, y0 = -ro["stage"]["x"] * 1e6 - sx, -ro["stage"]["y"] * 1e6 - sy
         v = {"hfw": hfw, "cx": x0 + rng.uniform(-0.5, 0.5) * sw, "cy": y0 + rng.uniform(-0.5, 0.5) * sw * H / W,
              "srot": rng.uniform(-math.pi, math.pi), "tilt": rng.uniform(*lv["tilt"]), "rot": rng.uniform(0, 2 * math.pi)}
         wx, wy = view_world_um(**v)
         col, row = (wx - x0) / sp + src.shape[1] / 2, (wy - y0) / sp + src.shape[0] / 2
         if col.min() < 0 or row.min() < 0 or col.max() > src.shape[1] - 1 or row.max() > src.shape[0] - 1:
             continue  # part of the view is outside the recorded image
-        mask = paint(geo, wx, wy)
+        mask = paint(geo, wx, wy, ro.get("hv"))
         if (mask > 0).mean() < 0.03:
             continue
         if fingers and np.isin(mask, fingers).any() and np.isin(mask, context).mean() < MIN_CONTEXT:
@@ -106,7 +107,7 @@ def load_sources(d: Path) -> list[tuple[np.ndarray, dict]]:
     for r in map(json.loads, (d / "shots.jsonl").read_text().splitlines()):
         st = r["readouts"]["stage"]
         if not (st["tilt"] or st["rot"] or r["controls"].get("srot")):
-            out.append((load_u16(d / f"{r['name']}.png"), r["readouts"]))
+            out.append((load_u16(d / f"{r['name']}.png"), r["readouts"] | {"hv": r["controls"]["hv"], "name": r["name"]}))
     return out
 
 

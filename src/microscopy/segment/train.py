@@ -1,12 +1,14 @@
 """Fine-tune Meta's original SAM (ViT-B) to label every pixel with a class. Runs in the `microsam` conda environment.
 
-    PYTHONPATH=src <microsam python> -m microscopy.segment.train --name soimems-trial --minutes 480
+    PYTHONPATH=src python -m microscopy.segment.train --name full --minutes 480        # all four specimens, one model
+    ... --specimen photonic                    # only one (or several) of them
     ... --steps 30 --name speed-test           # short timed test
     ... --freeze-encoder                       # lighter: train only the small decoder parts
     ... --resume                               # continue from the last checkpoint
 
 Training frames are made on the fly (crops.make_frame), so the model never sees the same frame twice. Validation
-uses a fixed set of frames from a seed that is never trained on. Writes runs/sam/models/<name>/: best.pt, last.pt,
+uses a fixed set of frames from a seed that is never trained on. Every specimen's classes get their own numbers in one
+shared list (background is shared); the specimen is known when measuring, so scores only allow that specimen's classes. Writes runs/sam/models/<name>/: best.pt, last.pt,
 log.jsonl, val.png. Nothing here needs the internet once the SAM weights are downloaded.
 """
 
@@ -29,7 +31,34 @@ from microscopy.segment.crops import LEVELS, load_sources, make_frame
 from microscopy.segment.geometry import overlay
 
 MODEL = "vit_b"
+SPECIMENS = ("soimems", "asic", "photonic", "metalens")
 PATCH = (768, 1024)  # whole frames: telling finger types apart needs the surroundings
+
+
+def best_device() -> str:
+    return "cuda" if torch.cuda.is_available() else "mps" if torch.backends.mps.is_available() else "cpu"
+
+
+def joint_classes(geometry: Path, specimens: list[str], seeds: list[int]) -> tuple[dict[str, int], dict[str, dict[str, int]]]:
+    """({class: number} over all specimens, the same per specimen). The order never depends on how they were listed."""
+    joint, per = {"background": 0}, {}
+    for sp in sorted(specimens, key=SPECIMENS.index):
+        own = [json.loads((geometry / f"{sp}-{s}.json").read_text())["classes"] for s in seeds]
+        assert all(c == own[0] for c in own), f"{sp}: geometry files list different classes"
+        new = [n for n, _ in sorted(own[0].items(), key=lambda kv: kv[1]) if n != "background"]
+        assert not set(new) & set(joint), f"{sp}: class name already used by another specimen"
+        joint |= {n: len(joint) + k for k, n in enumerate(new)}
+        per[sp] = {"background": 0} | {n: joint[n] for n in new}
+    return joint, per
+
+
+def label(scores: torch.Tensor, allowed: list[int] | None = None) -> torch.Tensor:
+    """Best class per pixel, B x H x W; only numbers in `allowed` if given."""
+    if allowed is not None:
+        keep = torch.full((scores.shape[1],), float("-inf"), device=scores.device)
+        keep[allowed] = 0
+        scores = scores + keep[None, :, None, None]
+    return scores.argmax(1)
 
 
 def to_tensor(img: np.ndarray) -> torch.Tensor:
@@ -40,11 +69,22 @@ def to_tensor(img: np.ndarray) -> torch.Tensor:
 
 
 class Frames(Dataset):
-    """Random challenge-like frames from several seeds of one specimen. fixed=True: same frames every time."""
+    """Random challenge-like frames from several specimens and seeds. fixed=True: same frames every time.
 
-    def __init__(self, data: Path, geometry: Path, specimen: str, seeds: list[int], n: int, fixed: bool):
-        self.items = [(json.loads((geometry / f"{specimen}-{s}.json").read_text()), load_sources(data / specimen / str(s)))
-                      for s in seeds]
+    per: {specimen: {class: number}} from joint_classes. Gives (image, mask, difficulty level, index into list(per)).
+    """
+
+    def __init__(self, data: Path, geometry: Path, per: dict, seeds: list[int], n: int, fixed: bool):
+        self.items = []
+        for k, (sp, numbers) in enumerate(per.items()):
+            for s in seeds:
+                geo = json.loads((geometry / f"{sp}-{s}.json").read_text())
+                lut = np.zeros(256, np.int64)  # number in the geometry file -> number in the shared list
+                for name, c in geo["classes"].items():
+                    lut[c] = numbers[name]
+                sources = load_sources(data / sp / str(s))
+                assert sources, f"no recordings in {data / sp / str(s)}"
+                self.items.append((geo, sources, lut, k))
         self.n, self.fixed, self.rng = n, fixed, None
 
     def __len__(self):
@@ -58,10 +98,11 @@ class Frames(Dataset):
                 w = get_worker_info()
                 self.rng = np.random.default_rng([time.time_ns(), w.id if w else 0])
             rng = self.rng
-        geo, sources = self.items[i % len(self.items) if self.fixed else rng.integers(len(self.items))]
+        # fixed: every item gets every level in turn
+        geo, sources, lut, k = self.items[i // len(LEVELS) % len(self.items) if self.fixed else rng.integers(len(self.items))]
         level = list(LEVELS)[i % len(LEVELS)]
         img, mask, _ = make_frame(geo, sources, level, rng)
-        return to_tensor(img), torch.from_numpy(mask.astype(np.int64)), i % len(LEVELS)
+        return to_tensor(img), torch.from_numpy(lut[mask]), i % len(LEVELS), k
 
 
 def build_model(n_classes: int, device: str, freeze_encoder: bool):
@@ -94,22 +135,23 @@ def loss_fn(scores: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
 
 
 @torch.no_grad()
-def validate(model, loader, n_classes: int, device: str):
-    """IOU per class, overall and per difficulty level, from summed pixel counts."""
+def validate(model, loader, per: dict, n_classes: int, device: str):
+    """IOU per class, overall and per difficulty level, from summed pixel counts (nan: not in these frames)."""
+    allowed = [list(v.values()) for v in per.values()]
     model.eval()
     conf = torch.zeros(len(LEVELS), n_classes, n_classes, dtype=torch.int64)
     shown = []
-    for x, y, lv in loader:
-        pred = forward(model, x.to(device)).argmax(1).cpu()
+    for x, y, lv, sp in loader:  # batches of one
+        pred = label(forward(model, x.to(device)), allowed[sp[0]]).cpu()
         for p, t, k in zip(pred, y, lv, strict=True):
             conf[k] += torch.bincount(t.flatten() * n_classes + p.flatten(), minlength=n_classes**2).reshape(n_classes, -1)
-        if len(shown) < 6:
-            shown.append((x[0, 0].numpy(), y[0].numpy().astype(np.uint8), pred[0].numpy().astype(np.uint8)))
+        if len(shown) < 8 and sum(s == int(sp[0]) for *_, s in shown) < max(2, 8 // len(per)):
+            shown.append((x[0, 0].numpy(), y[0].numpy().astype(np.uint8), pred[0].numpy().astype(np.uint8), int(sp[0])))
     model.train()
 
     def iou(c):
         tp = c.diagonal().float()
-        return (tp / (c.sum(0) + c.sum(1) - tp).clamp(min=1)).tolist()
+        return (tp / (c.sum(0) + c.sum(1) - tp)).tolist()  # 0 / 0 = nan
 
     return iou(conf.sum(0)), {name: iou(conf[k]) for k, name in enumerate(LEVELS)}, shown
 
@@ -117,7 +159,7 @@ def validate(model, loader, n_classes: int, device: str):
 def main(argv=None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--name", required=True)
-    p.add_argument("--specimen", default="soimems")
+    p.add_argument("--specimen", nargs="+", choices=SPECIMENS, default=list(SPECIMENS))
     p.add_argument("--train-seeds", type=int, nargs="+", default=[1, 2, 3, 4])
     p.add_argument("--val-seeds", type=int, nargs="+", default=[6])
     p.add_argument("--data", type=Path, default=Path("runs/sam/train"))
@@ -125,13 +167,13 @@ def main(argv=None) -> int:
     p.add_argument("--minutes", type=float, default=480)
     p.add_argument("--steps", type=int, default=10**9)
     p.add_argument("--val-every", type=int, default=250)
-    p.add_argument("--val-frames", type=int, default=24)
+    p.add_argument("--val-frames", type=int, default=48, help="shared out over specimens, seeds and 3 difficulty levels")
     p.add_argument("--batch", type=int, default=1)
     p.add_argument("--lr", type=float, default=1e-5, help="the paper's value; new output layers use 10x")
     p.add_argument("--freeze-encoder", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--workers", type=int, default=3)
-    p.add_argument("--device", default="mps")
+    p.add_argument("--device", default=best_device())
     a = p.parse_args(argv)
     for s in a.train_seeds + a.val_seeds:
         assert s % 5, "holdout seeds must never be used here"
@@ -139,10 +181,10 @@ def main(argv=None) -> int:
 
     out = Path("runs/sam/models") / a.name
     out.mkdir(parents=True, exist_ok=True)
-    train = Frames(a.data, a.geometry, a.specimen, a.train_seeds, 10**7, fixed=False)
-    val = Frames(a.data, a.geometry, a.specimen, a.val_seeds, a.val_frames, fixed=True)
-    classes = train.items[0][0]["classes"]
-    names = [n for n, _ in sorted(classes.items(), key=lambda kv: kv[1])]
+    classes, per = joint_classes(a.geometry, a.specimen, a.train_seeds + a.val_seeds)
+    train = Frames(a.data, a.geometry, per, a.train_seeds, 10**7, fixed=False)
+    val = Frames(a.data, a.geometry, per, a.val_seeds, a.val_frames, fixed=True)
+    names = list(classes)  # position = number
     train_loader = DataLoader(train, batch_size=a.batch, num_workers=a.workers, persistent_workers=a.workers > 0)
     val_loader = DataLoader(val, batch_size=1, num_workers=min(a.workers, 2))
 
@@ -154,12 +196,15 @@ def main(argv=None) -> int:
             (fresh if "output_hypernetworks" in n or "iou_prediction_head" in n or "iou_token" in n or "mask_tokens" in n
              else old).append(w)
     opt = torch.optim.AdamW([{"params": old, "lr": a.lr}, {"params": fresh, "lr": 10 * a.lr}], weight_decay=0.01)
-    step, best, used = 0, -1.0, 0.0
+    step, best, used, same = 0, -1.0, 0.0, True
     for path in (out / "last.pt", out / "previous.pt") if a.resume else ():
         if not path.exists():
             continue
         try:
             ck = torch.load(path, map_location="cpu", weights_only=False)
+            same = ck["classes"] == classes
+            if not same:
+                break
             model.load_state_dict(ck["model"])
             opt.load_state_dict(ck["opt"])
         except Exception as e:  # noqa: BLE001  damaged file: fall back to the one before it
@@ -168,14 +213,16 @@ def main(argv=None) -> int:
         step, best, used = ck["step"], ck["best"], ck["minutes"]
         del ck
         break
+    if a.resume and not same:
+        raise SystemExit(f"{out} holds a run with other classes: choose a new --name")
     print(f"{sum(w.numel() for w in old + fresh) / 1e6:.1f}M trainable parameters, device {a.device}, "
-          f"train seeds {a.train_seeds}, val seeds {a.val_seeds}, starting at step {step}", flush=True)
+          f"{' + '.join(per)}, {len(names)} classes, train seeds {a.train_seeds}, val seeds {a.val_seeds}, starting at step {step}", flush=True)
     log = (out / "log.jsonl").open("a")
     t0, t_step, losses, first = time.time(), time.time(), [], step
     minutes = lambda: used + (time.time() - t0) / 60
 
     def save(path: Path, full: bool):
-        ck = {"model": model.state_dict(), "step": step, "best": best, "minutes": minutes(), "classes": classes,
+        ck = {"model": model.state_dict(), "step": step, "best": best, "minutes": minutes(), "classes": classes, "specimens": per,
               "args": {k: str(v) for k, v in vars(a).items()}}
         if full:
             ck["opt"] = opt.state_dict()
@@ -186,18 +233,21 @@ def main(argv=None) -> int:
 
     def check():
         nonlocal best
-        all_iou, per_level, shown = validate(model, val_loader, len(names), a.device)
-        score = float(np.mean(all_iou[1:]))  # mean over the named classes, background left out
+        all_iou, per_level, shown = validate(model, val_loader, per, len(names), a.device)
+        mean = lambda v: float(np.nan_to_num(np.nanmean(v)))
+        by_specimen = {sp: mean([all_iou[c] for n, c in numbers.items() if c]) for sp, numbers in per.items()}
+        score = mean(list(by_specimen.values()))  # every specimen counts the same; background left out
         row = {"step": step, "minutes": round(minutes(), 1), "val_mean_iou": round(score, 4),
-               "val_iou": dict(zip(names, np.round(all_iou, 3).tolist(), strict=True)),
-               "val_mean_iou_by_level": {k: round(float(np.mean(v[1:])), 3) for k, v in per_level.items()}}
+               "val_mean_iou_by_specimen": {k: round(v, 3) for k, v in by_specimen.items()},
+               "val_iou": {n: None if math.isnan(v) else round(v, 3) for n, v in zip(names, all_iou, strict=True)},
+               "val_mean_iou_by_level": {k: round(mean(v[1:]), 3) for k, v in per_level.items()}}
         log.write(json.dumps(row) + "\n")
         log.flush()
         print(json.dumps(row), flush=True)
         sheet = Image.new("RGB", (1024, 384 * len(shown)))
-        for i, (im, t, q) in enumerate(shown):  # left: correct answer, right: model
+        for i, (im, t, q, sp) in enumerate(shown):  # left: correct answer, right: model
             for j, m in enumerate((t, q)):
-                sheet.paste(overlay(im, m, classes).resize((512, 384)), (512 * j, 384 * i))
+                sheet.paste(overlay(im, m, per[list(per)[sp]]).resize((512, 384)), (512 * j, 384 * i))
         sheet.save(out / "val.png")
         if score > best:
             best = score
@@ -205,7 +255,7 @@ def main(argv=None) -> int:
         save(out / "last.pt", full=True)
 
     bad = 0
-    for x, y, _ in train_loader:
+    for x, y, *_ in train_loader:
         if bad >= 20:  # exit with an error: the supervisor restarts from the last good checkpoint
             raise RuntimeError("20 frames in a row gave a non-finite loss or gradient")
         if step - first >= a.steps or minutes() >= a.minutes:
@@ -228,7 +278,8 @@ def main(argv=None) -> int:
         losses.append(loss.item())
         if step % 10 == 0:
             dt = (time.time() - t_step) / 10
-            mem = torch.mps.driver_allocated_memory() / 1e9 if a.device == "mps" else 0
+            mem = torch.mps.driver_allocated_memory() / 1e9 if a.device == "mps" else \
+                torch.cuda.max_memory_allocated() / 1e9 if a.device.startswith("cuda") else 0
             log.write(json.dumps({"step": step, "loss": round(float(np.mean(losses[-10:])), 4), "s_per_step": round(dt, 2)}) + "\n")
             print(f"step {step} loss {np.mean(losses[-10:]):.3f} {dt:.2f} s/step, GPU memory {mem:.1f} GB", flush=True)
             t_step = time.time()

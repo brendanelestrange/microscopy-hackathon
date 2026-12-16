@@ -29,7 +29,8 @@ def main() -> int:
             print(f"skip {row['name']}: tilted or rotated")
             continue
         img = load_u16(d / f"{row['name']}.png")
-        mask = paint(geo, *frame_world_um(row["readouts"], img.shape))
+        shift = geo.get("shifts", {}).get(row["name"], (0.0, 0.0))
+        mask = paint(geo, *frame_world_um(row["readouts"], img.shape, shift=shift), row["controls"]["hv"])
         Image.fromarray(mask).save(d / "masks" / f"{row['name']}.png")
         overlay(img, mask, geo["classes"]).save(d / "overlays" / f"{row['name']}.png")
         share = {n: f"{(mask == c).mean():.1%}" for n, c in geo["classes"].items()}

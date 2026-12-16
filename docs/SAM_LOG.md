@@ -3,7 +3,7 @@
 A record of what was actually done, in order, with enough detail to explain or repeat it.
 Ideas that were only discussed are not listed. Owner: Varrun Prakash.
 
-**Status (2026-12-16):** the soimems trial run finished. On the untouched test seed 7 it averages 0.81 IOU: body and anchors are good (0.95+), fingers are weaker (about 0.66) because the two types get mixed up in noisier images. The other three specimens have no training data yet.
+**Status (2026-12-16):** the soimems trial model was tested on sandbox images recorded with the four MEMS challenges' tilt, rotation and beam settings. It finds bodies, anchors and fingers well; it mixes up the two finger types, which a simple touch rule mostly fixes. The other three specimens have no training data yet.
 
 ## Background
 
@@ -269,6 +269,129 @@ Added `src/microscopy/segment/predict.py` (runs the model on any image) and `seg
 model and what each file is for). The model is too big for git, so a folder was prepared for Google Drive: the model,
 test results, an example, and a zip of the 96 training recordings with their masks.
 
+### 17. Test on tilted, challenge-like sandbox images (2026-12-16)
+
+Sandbox only, seed 6 (so seed 7 stays clean). No challenge was started.
+
+**How tilt and rotation move the picture.** Seven wide calibration images (`soimems-tilt-calibration.json`), each
+matched to the known outlines. The measured 2x2 matrices agree with this rule to within about 0.002-0.006:
+
+`image = R(srot) * squash_y(cos tilt) * R(rot) * (world + stage) + slide`
+
+- `srot` (scan) and `rot` (stage) turn the picture the same way, but tilt acts between them.
+- Tilting slides the view "up" (before scan rotation) by 84.5 um * sin(tilt): 40.5 um at 0.5 rad.
+- `src/microscopy/instrument/scene.py` (the team's simulator) uses a guess that adds both rotations together and has no
+  slide, so it differs from the real instrument when tilted. Not changed; Brendan still has to be told.
+
+The rule is in `segment/geometry.py` (`view_matrix`, `frame_world_um`).
+
+**Test images.** 24 images (`soimems-challenge-like.json`): the hv, detector, spot, dwell, resolution, working distance,
+zoom, tilt and both rotations of the four MEMS challenges, at 3 places, each tilted and untilted. Focus, stigmation and
+contrast were set by the auto procedures, so the images are sharp. The challenges lock those autos and start misaligned.
+
+**Scores** (IOU, `scripts/test_real_views.py`). The correct mask is placed with the rule and nudged by at most 1.2 um.
+
+| | Moving finger | Fixed finger | Anchor | Body |
+|---|---|---|---|---|
+| Tilted, model alone | 0.64 | 0.67 | 0.95 | 0.96 |
+| Tilted, with touch rule | 0.82 | 0.80 | 0.95 | 0.96 |
+| Untilted, model alone | 0.72 | 0.74 | 0.97 | 0.96 |
+| Untilted, with touch rule | 0.86 | 0.85 | 0.97 | 0.96 |
+
+Counting both finger types as one class, fingers score 0.86 tilted and 0.92 untilted: they are found, the type is the
+problem. 26% of moving-finger pixels were called fixed when tilted (20% untilted), but only 1-3% the other way round.
+
+- **Touch rule** (tried on the same predictions): take the biggest anchor or body region in view; fingers touching it get
+  its type, all others the other type. It rescues the images where nearly every finger was called fixed (0.06 -> 0.80),
+  but makes some already good images worse (worst: 0.96 -> 0.78). The cause of those has not been checked.
+- **Majority vote per finger** helped less (tilted 0.66 / 0.69): it cannot fix a finger that is mostly the wrong type.
+- First scoring attempt discarded: the automatic matching had slid two correct masks 3 and 9 um off. Limited since.
+
+Limits: one device, the same one used to pick the checkpoint, and the touch rule was designed on these images. Side walls
+count as background, so this says nothing about measuring finger height.
+
+### 18. Finger-type rule improved, then checked on seed 7 (2026-12-16)
+
+`src/microscopy/segment/fingers.py` replaces the touch rule of section 17. New: a finger whose attached end is outside
+the picture takes the opposite type of its nearest decided neighbour, because the types alternate.
+
+| Finger IOU (moving / fixed) | Model alone | With rule |
+|---|---|---|
+| Seed 6, 12 tilted sandbox images (rule designed on these) | 0.64 / 0.67 | 0.86 / 0.85 |
+| Seed 6, 12 untilted sandbox images (rule designed on these) | 0.72 / 0.74 | 0.93 / 0.92 |
+| Seed 7, 60 generated frames (check) | 0.65 / 0.67 | 0.60 / 0.62 |
+
+**The rule helps on sharp images but fails the check on noisy ones.** On seed 7 the average of the four classes goes
+0.967 -> 0.968 on mild frames, 0.754 -> 0.777 on medium, and 0.736 -> 0.668 on severe. 12 frames got worse (10 of them
+severe) and 4 better. Why has not been checked. It is therefore not applied by `predict.py`. Seed 7 has now been used to
+judge the rule, so further tuning needs another unseen seed for its final check.
+
+### 19. Recording photonic, asic and metalens (2026-12-16)
+
+- 24 wide shots (`other-find.json`) to locate the parts on seeds 1, 2, 3, 4, 6, 7.
+- 14 test shots (`other-charging-test.json`) at 100-240 um wide, seed 1: the `charging` readout stayed off in all of
+  them, at 2.5-15 kV. The charging seen in section 10 was in much tighter views.
+- The buried spiral is not visible at 7 kV (backscatter) but clear at 15 kV.
+- Single metalens pillars cannot be made out at 100-130 um wide.
+- Training lists: `asic-train.json` (96 images), `photonic-train.json` (96), `metalens-train.json` (90), recorded one
+  after another by `scripts/record_all.sh`. All recorded.
+- **24 metalens images retaken.** The 10 um pillar close-ups burned a dark mark into the test lattice, which showed in the
+  later 5 kV and 6.5 kV images of the same device. Those images were set aside (`runs/sam/burned/`) and retaken on fresh
+  devices. The shot list now takes the close-ups last.
+
+### 20. asic masks (2026-12-16, approved by Varrun)
+
+96 images recorded (4 views x 4 settings x 6 seeds), all on the first try. `scripts/fit_asic.py` drafts the geometry.
+
+- The passivation window is a staircase of five equal 48 um steps, x = 300 to 540 um, in the same place on all 6 seeds:
+  M1, M2, M3, M4, empty. Track sizes and pad sizes differ between seeds.
+- **Whole steps are labelled (m1_band ... m4_band), not single tracks.** At challenge zoom a track is a few pixels wide,
+  finer than SAM's mask output (1/4 of the image resolution). Single track edges are left to the measuring code.
+- `bond_pad` is the full aluminium square including the fainter rim under the passivation, as the challenge defines it.
+  Measured sides: 67.0, 70.0, 80.9, 62.1, 70.0, 80.9 um (seeds 1, 2, 3, 4, 6, 7). The lead below it is background.
+- `open_window` is the empty fifth step.
+
+### 21. photonic masks (2026-12-16, approved by Varrun)
+
+`scripts/fit_photonic.py` drafts the geometry. Classes: cladding_window, nitride (block and tapers), grating, heater, spiral.
+
+- Windows, block and grating outer ends are in the same place on all 6 seeds. The heater, the spiral and the length of the
+  grating differ.
+- Grating and spiral are labelled as whole areas, not single teeth or turns (too fine for SAM's mask output).
+- The spiral is two interleaved arms around the heater's centre, starting at a radius of 60, 70 or 80 um, with 4 turns
+  (seeds 1, 2, 4) or 6 (seeds 3, 6, 7). Seed 6 needed a start value read by eye.
+- The spiral is only labelled in images taken at 10 kV or more. At 7 kV it is faint on some seeds and invisible on others.
+- **The picture moves when the beam voltage changes**: in the heater images by up to about 1.2 um at 7 kV and 3 um at 5 kV,
+  relative to 15 kV (seed 7: hardly at all). The shifts are measured by matching the heater's edges, stored in the
+  geometry files, and used for the masks and the training frames. On seeds 2, 3 and 7 no heater bend is in view, so their
+  up/down shift is not known and not corrected. Shifts of the other specimens were not corrected.
+- On seeds 2, 3 and 7 the heater's top and bottom were read from the blurred wide images (about 1.5 um uncertain); they lie
+  outside the training images.
+
+### 22. metalens masks (2026-12-16, approved by Varrun)
+
+`scripts/fit_metalens.py` drafts the geometry. Classes: lens, test_lattice. Both are whole areas, not single pillars.
+
+- Lens radius: 218.5, 200.5, 155.6, 188.5, 205.6, 154.7 um (seeds 1, 2, 3, 4, 6, 7), from 630-800 edge points each, which
+  typically lie 0.25 um from the fitted circle.
+- The lattice is a square of about 59.8 um on every seed. The alignment cross is background.
+
+### 23. Four specimens in one model, handed over for training (2026-12-16)
+
+The full training will be done by Brendan on a GPU: instructions in `segmentation/TRAINING.md`.
+
+- `train.py`, `evaluate.py` and `predict.py` now handle several specimens: 18 classes in one shared list. Scores and
+  predictions only allow the classes of the specimen in the picture. An NVIDIA GPU is used if there is one (not tested).
+- **54 wider pictures added** (280 um, seeds 1-4, 6, 7: 36 photonic couplers, 18 metalens lattices). The first close-ups were so
+  tight that rotated training views rarely fitted. Out of 30 frames per device, the lattice went from 1-9 to 15-17 and the
+  grating from 2 to 7-8. The approved geometry was used unchanged and fits the new pictures.
+- Checked: the trial model gives exactly the same mask as before; a supervised run starts and finishes; resuming, batch 2,
+  the holdout-seed guard and the guard against mixing different class lists work.
+- **Learning check** (21 min, 165 steps on the Mac, 5.7-7.3 s/step, 4.9 GB): loss fell from about 4.1 to about 2.5 by step 90.
+  Mean score on seed 6 (24 frames) was 0.139, 0.161 and 0.158 at steps 60, 120 and 165. The model outlines the right shapes on
+  all four specimens but mostly gives them the wrong class. Far too short to judge the final quality: the trial took 5,892
+  steps for one specimen. This run only shows that the code works.
+
 ## Where things are
 
 | What | Where | In git? |
@@ -278,7 +401,7 @@ test results, an example, and a zip of the 96 training recordings with their mas
 | Mask geometry | `segmentation/geometry/` | yes |
 | Scouting shot lists (rounds 1-3) | `segmentation/shots/` | yes |
 | Scouting images, masks, overlays | `runs/sam/scout/<specimen>/<seed>/` | no |
-| soimems training images, masks, overlays | `runs/sam/train/soimems/<seed>/` | no |
+| Training images, masks, overlays | `runs/sam/train/<specimen>/<seed>/` | no (zip on the team's Drive) |
 | Trained models | `runs/sam/models/<name>/` | no |
 | Experiments and outputs | `runs/sam/` | no |
 | Model software | conda environment `microsam` | no |
