@@ -48,7 +48,17 @@ def test_claude_cannot_invent_the_number():
     res, llm, _, _ = go(turns)
     last_results = llm.requests[2]["messages"][-1]["content"]
     assert last_results[0]["is_error"] and "not within 10 %" in last_results[0]["content"]
-    assert res.debug["fallback"]  # never got a valid proposal -> scripted fallback
+    assert res.debug["fallback"]  # never got a valid proposal -> fallback
+
+
+def test_fallback_reuses_last_tool_measurement(monkeypatch):
+    from microscopy import measure
+
+    calls = []
+    monkeypatch.setattr(measure, "solve", lambda *a: calls.append(1))
+    res, *_ = go([("measure_feature", {}), ("refusal", None)])
+    assert res.debug["fallback"] and "last tool measurement" in res.why
+    assert calls == [] and res.debug["would_submit"]
 
 
 def test_tool_errors_are_returned_not_raised():

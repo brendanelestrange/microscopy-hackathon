@@ -51,10 +51,35 @@ def test_broken_stage_does_not_kill_run(stub_inst, monkeypatch):
     assert r.debug["would_submit"]
 
 
-def test_invalid_answer_not_submitted(stub_inst, monkeypatch):
-    monkeypatch.setattr(measure, "solve", lambda i, b: Result({"value": float("nan")}, 1.0))
-    r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"), dry_run=False, confirm=lambda b, r: True)
+def test_invalid_answer_not_submitted(stub_inst):
+    b = challenges.briefing("um-mems-gap")
+    r = orchestrator.finalize(stub_inst, b, Result({"value": float("nan")}, 1.0), dry_run=False,
+                              confirm=lambda b, r: True)
     assert stub_inst.s.submitted == [] and not r.debug["would_submit"]
+
+
+@pytest.mark.parametrize("bad", [lambda i, b: Result({"value": float("nan")}, 1.0),
+                                 lambda i, b: 1 / 0])
+def test_failed_measure_still_submits_placeholder(stub_inst, monkeypatch, bad):
+    monkeypatch.setattr(measure, "solve", bad)
+    r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"), dry_run=False, confirm=lambda b, r: True)
+    assert stub_inst.s.submitted == [{"value": measure.FALLBACK_VALUE}]
+    assert r.confidence == 0.0 and r.why.startswith("FALLBACK") and r.debug["fallback"]
+
+
+def test_near_deadline_skips_locate_but_still_measures(stub_inst, monkeypatch):
+    ran = []
+    for mod in (align, locate, measure):
+        monkeypatch.setattr(mod, "solve", lambda i, b, n=mod.__name__: ran.append(n) or Result(
+            {"value": 2e-6} if n.endswith("measure") else {}, 0.5))
+    stub_inst.ledger.run = {"time_used": orchestrator.config.SUBMIT_DEADLINE_S - 10}
+    r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"))
+    assert ran == ["microscopy.measure"] and r.answer == {"value": 2e-6}
+
+    stub_inst.ledger.run = {"time_used": orchestrator.config.SUBMIT_DEADLINE_S + 1}
+    ran.clear()
+    r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"))
+    assert ran == [] and r.why.startswith("FALLBACK")
 
 
 def test_cli_live_requires_both_flags():

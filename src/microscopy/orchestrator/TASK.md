@@ -26,6 +26,11 @@ est_live_s. Agent: also tokens and LLM latency (in the trace).
 ## Baseline (fake, seeds 1-3) - scripted: expected score 0 (locate misses, so measure measures the wrong thing)
 Agent mode is wired and tested offline (ScriptedLLM / cassettes); no real Claude numbers yet.
 
+## Answer guarantee
+- Align/locate stop `FINAL_STAGE_RESERVE_S` before `SUBMIT_DEADLINE_S`; measure starts any time before it.
+- Measure raises / NaN / skipped -> `fallback_result` submits `measure.FALLBACK_VALUE` (conf 0). `finalize` still refuses invalid answers.
+- Agent without a proposal -> its last tool measurement; none -> scripted measure -> placeholder.
+
 ## Open items
 - Record real Claude cassettes on the fake, compare `--mode agent` vs scripted in the harness, effort low vs medium.
 - Use `scoring.marginal_value_of_waiting` to decide when to stop refining.

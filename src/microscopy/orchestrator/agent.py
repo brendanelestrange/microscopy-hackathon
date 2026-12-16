@@ -32,7 +32,7 @@ from microscopy import align, challenges, config, locate, measure, trace
 from microscopy.imaging import view8
 from microscopy.instrument import Instrument
 from microscopy.instrument.panel import parse_panel
-from microscopy.orchestrator import Confirm, elapsed_s, finalize
+from microscopy.orchestrator import Confirm, elapsed_s, fallback_result, finalize, valid_answer
 from microscopy.orchestrator.llm import LLM
 from microscopy.types import Briefing, Result
 
@@ -257,11 +257,20 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
             stop_reason = "proposed"
             break
 
-    if tools.proposal is None:  # fallback: always end with an answer
+    if tools.proposal is None and tools.measurements:  # fallback 1: Claude's last tool measurement, no extra time
+        why = f"agent stopped ({stop_reason}) without a proposal: last tool measurement"
+        trace.emit("agent", "fallback", why=why)
+        final = Result({"value": tools.measurements[-1]}, 0.0, why, debug={"fallback": True})
+    elif tools.proposal is None:  # fallback 2: always end with an answer
         why = f"agent stopped ({stop_reason}) without a proposal: scripted measure fallback"
         trace.emit("agent", "fallback", why=why)
-        res = measure.solve(inst, briefing)
-        final = Result(res.answer, 0.0, why, debug={"fallback": True})
+        try:
+            res = measure.solve(inst, briefing)
+        except Exception as e:  # noqa: BLE001 - a broken stage must not lose the run
+            res = Result({}, 0.0, f"measure raised {type(e).__name__}: {e}")
+        if not valid_answer(briefing.kind, res.answer):
+            res = fallback_result(briefing, res)
+        final = Result(res.answer, 0.0, f"{why}; {res.why}", debug={"fallback": True})
     else:
         p = tools.proposal
         trace.emit("agent", "approval_request", params={"answer": {"value": p["value"]}}, confidence=p["confidence"],

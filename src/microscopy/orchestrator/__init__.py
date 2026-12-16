@@ -52,13 +52,17 @@ def valid_answer(kind: str, answer: dict[str, Any]) -> bool:
 
 
 def run_stages(inst: Instrument, briefing: Briefing, stages: tuple[str, ...] | None = None) -> dict[str, Result]:
-    """Run the pipeline. A stage that raises is logged and replaced by a 0-confidence Result."""
+    """Run the pipeline. A stage that raises is logged and replaced by a 0-confidence Result.
+
+    Earlier stages stop FINAL_STAGE_RESERVE_S before the deadline so the last stage (the answer) still runs.
+    """
     stages = stages or PIPELINES[briefing.kind]
     out: dict[str, Result] = {}
-    for name in stages:
-        if elapsed_s(inst) > config.SUBMIT_DEADLINE_S:
+    for i, name in enumerate(stages):
+        cutoff = config.SUBMIT_DEADLINE_S - (0.0 if i == len(stages) - 1 else config.FINAL_STAGE_RESERVE_S)
+        if elapsed_s(inst) > cutoff:
             inst.ledger.log("deadline", module="orchestrator", skipped=name)
-            break
+            continue  # skip to the final stage: it may still have time
         t0 = time.monotonic()
         try:
             res = STAGE_MODULES[name].solve(inst, briefing)
@@ -83,8 +87,22 @@ def run(
     """
     stages = run_stages(inst, briefing)
     final = stages.get(PIPELINES[briefing.kind][-1]) or Result(answer={}, confidence=0.0, why="final stage missing")
+    if not valid_answer(briefing.kind, final.answer):
+        final = fallback_result(briefing, final)
     final.debug["stages"] = {k: {"answer": v.answer, "confidence": v.confidence, "why": v.why} for k, v in stages.items()}
     return finalize(inst, briefing, final, dry_run, confirm)
+
+
+def fallback_result(briefing: Briefing, failed: Result) -> Result:
+    """A valid, almost surely wrong answer for when the final stage gave none.
+
+    Wrong scores 0, the same as no answer, so sending a placeholder costs nothing. Only `measure` has one;
+    other kinds keep the failed Result and finalize refuses it.
+    """
+    if briefing.kind != "measure":
+        return failed
+    why = f"FALLBACK {measure.FALLBACK_VALUE:g}: final stage gave no valid answer ({failed.answer}); {failed.why}"
+    return Result({"value": float(measure.FALLBACK_VALUE)}, 0.0, why, debug={**failed.debug, "fallback": True})
 
 
 def finalize(inst: Instrument, briefing: Briefing, final: Result, dry_run: bool = True,

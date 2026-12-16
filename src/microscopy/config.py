@@ -20,6 +20,9 @@ SUBMIT_CONFIDENCE = 0.9
 # Wall-clock seconds after `start` by which we submit our best answer no matter what.
 # Challenge budget is 600 s; leave margin for the submit round-trip and approval.
 SUBMIT_DEADLINE_S = 540.0
+# Align/locate stop this long before SUBMIT_DEADLINE_S, so the final (measure) stage still gets to run:
+# a real measurement late beats a skipped one. The final stage itself starts any time before the deadline.
+FINAL_STAGE_RESERVE_S = 30.0
 # Seconds a human gets to answer the y/N submit prompt before we keep waiting
 # (time keeps counting: approvals cost score).
 APPROVAL_TIMEOUT_S = 60.0
