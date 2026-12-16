@@ -28,6 +28,13 @@ APPROVAL_TIMEOUT_S = 60.0
 MAX_RPS = 15.0  # server allows 20/s per key; stay under it
 WD_MARGIN_M = 2e-4  # keep stage wd this far above wdMin (touch alarm = -50)
 IMAGE_SHAPE = (768, 1024)  # /image is always this shape, even at reduced scan res
+# Retries: 429 / 503 (busy, capacity) mean the server did not process the request, so the wrapper resends
+# with no attempt limit. Calls stop retrying (and raise, so the stage fails soft and finalize still runs)
+# once the instrument's elapsed time passes these limits:
+RETRY_UNTIL_S = SUBMIT_DEADLINE_S  # every call except submit
+SUBMIT_RETRY_UNTIL_S = 1800.0  # submit keeps trying; the server ends it with run_over, not 503
+CONNECT_RETRY_S = 900.0  # opening a sandbox / starting a run (the run clock is not running yet)
+TRANSPORT_RETRY_PAUSE_S = 2.0  # pause after a network error or 502/504 (no Retry-After)
 
 # ---- server outages (outage.py) ------------------------------------------
 OUTAGE_PATIENCE_S = 240.0  # keep repeating one step for this long; a run lasts 600 s, so later is hopeless anyway
@@ -60,8 +67,12 @@ FOCUS_FOV_M = 120e-6  # view width for focusing on the target: shows a whole pad
 HOLDOUT_MODULUS = 5
 DEFAULT_DEV_SEEDS = (1, 2, 3, 4, 6, 7, 8, 9)
 # Offline runs have no real latency: estimate live wall time as requests x this. Measure it with
-# `harness --source live` and update (probe on 2026-12-14: roughly 0.1-0.4 s per request incl. rendering).
-LIVE_S_PER_REQUEST = 0.25
+# `harness --source live` and update.
+# Measured 2026-12-15 (asic seed 1, healthy part of the run): 30 requests in 44.0 s = 1.47 s/request.
+# set ~0.7 s median, acquire ~2.15 s median (wait(frameTime) + ~350 kB PNG). Server was loaded (503 busy
+# soon after), so this may be pessimistic. Not counted here: session creation (~45 s, before `start`)
+# and 503-busy stalls (the server excludes engine-page waits from scored time).
+LIVE_S_PER_REQUEST = 1.5
 
 # ---- Claude agent (orchestrator/agent.py) --------------------------------
 LLM_MODEL = "claude-opus-5-5"

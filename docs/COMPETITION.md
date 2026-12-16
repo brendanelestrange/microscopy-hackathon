@@ -10,7 +10,7 @@ Server: https://virtual-sem-hackathon.bracara-photonics.com
 
 ## This competition, verified against the live API (2026-12-14)
 
-Snapshot of all 16 challenge descriptions: [`challenges.json`](challenges.json). Target table: `src/microscopy/challenges.py`.
+Snapshot of all 16 challenge descriptions: [`challenges.json`](challenges.json). Human checklist: [`CHALLENGES.md`](CHALLENGES.md). Target table: `src/microscopy/challenges.py`.
 
 - **All 16 challenges are `measure`.** Specimens: `soimems`, `photonic`, `asic`, `metalens` (all four exist in the sandbox).
   There are no align or locate challenges: align and locate are stages inside every measure run.

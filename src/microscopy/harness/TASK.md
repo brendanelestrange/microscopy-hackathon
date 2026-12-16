@@ -29,7 +29,7 @@ See the module TASK.md files. A 48-case module run takes about 1 min offline.
 - Fixture truth (labels.json) comes from Chloe (fixtures/README.md); it is loaded automatically, so locate/measure
   get fixture numbers as soon as labels exist. Report how many cases have labels.
 - Record more fixture seeds with your key: `scripts/record.py --seeds 2 3 4`.
-- Measure `LIVE_S_PER_REQUEST` live and add LLM latency for agent mode.
+- `LIVE_S_PER_REQUEST` measured once (1.5 s, see config.py): re-measure on more cases; add LLM latency for agent mode.
 - A `--compare runs/A runs/B` diff table for PRs. Parallel offline runs (multiprocessing).
 
 ## Rules that apply to everyone
