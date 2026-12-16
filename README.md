@@ -48,6 +48,7 @@ Each module has a `TASK.md`: goal, exact interface, what it may call, metric, ba
 | 6 | [`harness/`](src/microscopy/harness/TASK.md) | Benchmarks: accuracy, time, dose, expected score | Varrun Prakash | yes |
 | 7 | [`dashboard/`](src/microscopy/dashboard/TASK.md) | Live/replay view of the trace, presentation | Angelina Ju | no (offline) |
 | 8 | [`fixtures/`](fixtures/README.md) | Ground-truth labels for recorded data, fake-vs-real checks | Chloe Kirk | no (offline) |
+| 9 | [`segment/`](segmentation/README.md) | Fine-tuned SAM: label structures in an image (trial, soimems only) | Varrun Prakash | no (recording: yes) |
 
 API keys (the team limit is 4): Brendan, Langa, Ahadu, Varrun.
 

@@ -3,7 +3,7 @@
 A record of what was actually done, in order, with enough detail to explain or repeat it.
 Ideas that were only discussed are not listed. Owner: Varrun Prakash.
 
-**Status (2026-12-15):** scouting finished (59 images); first masks made and approved for soimems. No training yet.
+**Status (2026-12-16):** the soimems trial run finished. On the untouched test seed 7 it averages 0.81 IOU: body and anchors are good (0.95+), fingers are weaker (about 0.66) because the two types get mixed up in noisier images. The other three specimens have no training data yet.
 
 ## Background
 
@@ -176,6 +176,99 @@ wash out, go black or shift slightly. It never appeared on soimems or asic.
 **Bond pad:** at 15 kV (standard detector) a fainter border is visible around the bright pad. At 5 kV backscatter only
 the bright square is visible. The border is probably the metal under the passivation, which the pad challenge counts.
 
+### 11. soimems training images (2026-12-15)
+
+Recorded 96 images: 6 seeds (1, 2, 3, 4, 6, 7) x 4 views x 4 settings. All succeeded on the first try.
+
+- Views: whole device (600 um wide), left comb, body, right comb (240 um wide each).
+- Settings: 15 kV, 8 kV and 2.5 kV with the standard detector (ETD), and 5 kV with backscatter (BSE).
+- Seeds 1-4 are for training, 6 for validation, 7 for the final test.
+- Shot lists: `segmentation/shots/soimems-find.json` (wide shots used to aim) and `soimems-train.json`.
+
+### 12. Masks for seeds 2, 3, 4, 6, 7 (2026-12-15)
+
+Each seed has a different layout, so each needs its own geometry file. `scripts/fit_soimems.py` drafts it from the
+15 kV images, starting from rough positions read off the overview by eye (`soimems-guess.json`):
+
+- Edges are found where brightness jumps between the dark surroundings and a structure's bright rim.
+- A finger touching the body is "moving"; one touching an anchor is "fixed".
+- Fingers are fitted as an evenly spaced comb. Worst misfit 0.29 um (seed 3), at most 0.09 um on the other seeds.
+- On seed 7 the comb is taller than the close-ups, so the outer rows were added from the overview.
+- Etch holes are assumed to be 7.2 um, the size measured on seed 1.
+
+Check: run on seed 1, the script overlaps the approved hand-made masks by 96-98% (IOU) for every class.
+
+| Seed | Moving / fixed fingers per side | Finger spacing (um) | Holes |
+|---|---|---|---|
+| 2 | 9 / 9 | 19.96 | 9 x 9 |
+| 3 | 12 / 12 | 14.48 | 11 x 9 |
+| 4 | 9 / 9 | 13.48 | 9 x 9 |
+| 6 | 8 / 8 | 15.97 | 9 x 7 |
+| 7 | 12 / 12 | 16.48 | 9 x 11 |
+
+Seeds 3 and 7 have extra thin arms running under the fingers and behind some holes. They are labelled background.
+
+### 13. Training script and speed tests (2026-12-15)
+
+`src/microscopy/segment/train.py` fine-tunes Meta's original SAM ViT-B (94.0M parameters, all trainable) to give every
+pixel one of the 5 soimems classes. Training frames are generated on the fly; validation uses 24 fixed frames from seed 6.
+It saves the best and the latest checkpoint and can resume.
+
+| Test | Speed | GPU memory |
+|---|---|---|
+| Full model, as is | 33.8 s per step (Mac ran out of memory and swapped; stopped) | 11.8 GB |
+| Full model, recomputing encoder blocks instead of storing them | 4.4-6.6 s per step | 4.9-5.2 GB |
+
+The second version is used, so the image encoder does not have to be frozen. Stopping and resuming was tested and works.
+The speed-test models (30-50 steps) are far too short to mean anything and are not results.
+
+Check by Varrun: asked about one spot on seed 7 (fingers looking merged, a white line behind two of them). Compared with
+the close-up: the fingers are separate and the outlines fit; the line is the edge of an extra arm under the fingers.
+Varrun then gave the go-ahead for training.
+
+### 14. Overnight trial run `soimems-trial` (started 2026-12-15 19:43)
+
+Full ViT-B, nothing frozen, 1024x768 frames, batch size 1, learning rate 1e-5 (1e-4 for the new output layers), 480
+minutes, trained on seeds 1-4, scored every 250 steps on 24 fixed frames from seed 6.
+
+`scripts/train_supervised.py` runs it and restarts it from the last checkpoint after a crash or 20 minutes without
+output, always with the same settings. Tested beforehand on a throwaway run with a forced crash, a forced freeze and a
+damaged checkpoint: it recovered from all three. `scripts/watch_training.sh` reports when it ends or needs help.
+
+```bash
+caffeinate -is <microsam python> scripts/train_supervised.py --name soimems-trial --minutes 480 \
+  --train-seeds 1 2 3 4 --val-seeds 6 --val-every 250 --val-frames 24 --workers 2
+```
+
+### 15. Results of `soimems-trial` (2026-12-16)
+
+Finished at 03:44 after 480 minutes and 5892 steps, with no crashes, restarts or skipped frames. The last checkpoint
+was also the best on seed 6. It was then scored once on 60 generated frames from seed 7, which was not used for training
+or for choosing the checkpoint (`src/microscopy/segment/evaluate.py`). Scores are IOU (overlap, 1.0 = perfect).
+
+| Part | Seed 6 (24 frames, used to pick the checkpoint) | Seed 7 (60 frames, test) |
+|---|---|---|
+| Moving body | 0.978 | 0.978 |
+| Anchor | 0.943 | 0.953 |
+| Moving finger | 0.851 | 0.651 |
+| Fixed finger | 0.881 | 0.667 |
+| Average of the four | 0.914 | 0.812 |
+
+Seed 7 by difficulty: mild 0.967, medium 0.754, severe 0.736. 41 of the 60 frames score 0.9 or more; 10 score below 0.75.
+
+What goes wrong on seed 7: 15.6% of moving-finger pixels are called fixed and 10.6% of fixed-finger pixels moving; a
+further 7-8% of finger pixels are missed. In the worst frame (0.015) the finger outlines are right but every type is
+swapped: only a sliver of the body is in view and the model took it for an anchor. Other bad frames are very noisy.
+
+Limits: these are generated frames, made by cropping, rotating and adding noise to clean recordings. The model has not
+been tested on images recorded directly at the challenge settings, or on tilted views.
+
+### 16. Shared with the team (2026-12-16)
+
+Added `src/microscopy/segment/predict.py` (runs the model on any image) and `segmentation/README.md` (how to use the
+model and what each file is for). The model is too big for git, so a folder was prepared for Google Drive: the model,
+test results, an example, and a zip of the 96 training recordings with their masks.
+
 ## Where things are
 
 | What | Where | In git? |
@@ -185,6 +278,8 @@ the bright square is visible. The border is probably the metal under the passiva
 | Mask geometry | `segmentation/geometry/` | yes |
 | Scouting shot lists (rounds 1-3) | `segmentation/shots/` | yes |
 | Scouting images, masks, overlays | `runs/sam/scout/<specimen>/<seed>/` | no |
+| soimems training images, masks, overlays | `runs/sam/train/soimems/<seed>/` | no |
+| Trained models | `runs/sam/models/<name>/` | no |
 | Experiments and outputs | `runs/sam/` | no |
 | Model software | conda environment `microsam` | no |
 | Downloaded model weights | `~/Library/Caches/micro_sam/models/` | no |
