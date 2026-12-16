@@ -66,9 +66,10 @@ OVERVIEW_STAGE_Y_M = 1.4e-4  # frames at +/- this stageY together cover the whol
 LOCATE_BEAM = {
     "photonic": {"hv": 1500.0, "detector": "etd"},
     "metalens": {"hv": 1500.0, "detector": "etd"},
-    "soimems": {"detector": "etd"},
+    "soimems": {"hv": 2500.0, "detector": "etd"},  # fingers keep their size under repeated imaging here; at 15 kV they grow
 }
 LOCATE_KEEP_BEAM = ("um-pic-spiral-pitch",)  # the spiral is buried: a weak beam would not reach it
+COMB_FOCUS_OFFSET_M = 35e-6  # focus this far along the comb, so the measured spot stays fresh (30 um view, comb ~150 um)
 FOCUS_FOV_M = 120e-6  # view width for focusing on the target: shows a whole pad, so there are edges in view
 
 # ---- harness -------------------------------------------------------------

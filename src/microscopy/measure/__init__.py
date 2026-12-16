@@ -10,10 +10,12 @@ Public API:
 
 import math
 
-from microscopy import trace
+from microscopy import align, config, trace
 from microscopy.challenges import spec_for
 from microscopy.instrument import Instrument
+from microscopy.measure.comb import measure_comb
 from microscopy.measure.edges import Measurement, measure_feature
+from microscopy.outage import keep_trying
 from microscopy.types import Briefing, Result
 
 __all__ = ["FOV_M", "Measurement", "measure_feature", "solve"]
@@ -29,9 +31,50 @@ FOV_M = {
 FALLBACK_VALUE = 1e-6  # submitted if nothing is found: a valid but almost surely wrong answer
 
 
+COMB_FOV_M = {"pitch": 60e-6, "width": 30e-6, "gap": 30e-6}  # pitch needs several fingers, width and gap fine pixels
+
+
+def _focus_beside(inst: Instrument) -> None:
+    """Focus and stigmate on a neighbouring part of the comb, then come back to the untouched spot.
+
+    Live, fingers looked up to 25 % wider after many images of the same spot. On fresh spots the first image was good.
+    """
+    y = keep_trying(inst.controls, "reading the stage").get("stageY")
+    if y is None:  # can't promise to come back, so focus right here
+        align.autofocus(inst, span=8e-5, steps=5, refine=1)
+        return
+    keep_trying(lambda: inst.set(stageY=y + config.COMB_FOCUS_OFFSET_M), "moving beside the target")
+    if align.autofocus(inst, span=8e-5, steps=5, refine=1):
+        align.autostig(inst)
+        align.autofocus(inst, span=2e-5, steps=3, refine=0)
+    keep_trying(lambda: inst.set(stageY=y), "moving back to the target")
+
+
+def _solve_comb(inst: Instrument, quantity: str) -> Result | None:
+    """MEMS pitch, width, gap: turn the scan so the fingers stand upright, then measure their edges."""
+    keep_trying(lambda: inst.set(srot=math.pi / 2, mag=0.127 / COMB_FOV_M[quantity]), "view for measuring")
+    if quantity != "pitch":  # spacing survives blur, edge positions don't
+        _focus_beside(inst)
+    img, ro = keep_trying(inst.acquire, "measuring image")
+    value, spread, n = measure_comb(img, float(ro["pixel"]), quantity)
+    if not math.isfinite(value):
+        return None
+    # Only the agreement inside one image: it cannot see a wrong focus or a wrong idea of where an edge is.
+    confidence = (0.9 if quantity == "pitch" else 0.6) if spread < 0.005 else 0.3
+    return Result({"value": value}, confidence, f"comb {quantity} from finger edges: {n} strips agree to {spread:.2%}",
+                  debug={"spread": spread, "strips": n})
+
+
 def solve(inst: Instrument, briefing: Briefing) -> Result:
-    """Answer: {"value": float in SI}. BASELINE: zoom to a fixed FOV, one frame, threshold-edge runs."""
+    """Answer: {"value": float in SI}. MEMS pitch, width and gap use comb.py; the rest is still the BASELINE:
+    zoom to a fixed FOV, one frame, threshold-edge runs."""
     spec = spec_for(briefing)
+    if spec.specimen == "soimems" and spec.quantity in COMB_FOV_M:
+        res = _solve_comb(inst, spec.quantity)
+        if res is not None:
+            trace.result("measure", res)
+            return res
+        keep_trying(lambda: inst.set(srot=0.0), "undoing the scan rotation")  # the baseline expects an unrotated view
     inst.set(mag=0.127 / FOV_M.get(spec.challenge_id, 40e-6))
     img, ro = inst.acquire()
     m = measure_feature(img, ro, spec)

@@ -1,4 +1,4 @@
-# Langa's build log: align + locate
+# Langa's build log: align, locate and measure
 
 What changed, why, how it was checked, and what is still unproven. Newest entry at the bottom.
 Add an entry for each piece of work. If it edits something from an earlier entry, list that under "Changes to
@@ -12,14 +12,15 @@ number; the orchestrator submits it. Each of the 16 challenges allows one attemp
 | Piece | State |
 |---|---|
 | Align: gun, aperture, stigmator centre | **Works live on all 4 specimens**: 32 of 32 runs at full beam (seeds 3 and 4) |
-| Align: astigmatism (`stigX`, `stigY`) | Not built |
+| Align: astigmatism | `stigY` corrected for MEMS width and gap (entry 8). `stigX` not corrected |
 | Locate: finding the target | **15 of 16 live on seed 4**. The miss (MEMS pitch) was fixed and then found live |
 | Focus (end of locate) | Within 77 um of `autoFocus` on 13 of 16 (seed 4). M2, M3 and spiral are 180 to 780 um away, but look sharp |
 | Locate: fine centring on one finger / track / pillar | Not built |
-| Measure | Started: prototype only |
+| Measure: MEMS pitch, width, gap | **Built and run live on seeds 2, 3, 4** (entry 8). Exact edge position for width and gap unconfirmed |
+| Measure: the other 13 | Still the starter code |
 
 Unscored sandbox only, no scored attempts used. Entries 1 to 6 are in `main` (Brendan merged them on 2026-12-16, pull request #6).
-Entry 7 is on `langa-branch`, not in `main` yet.
+Entry 7 is on `langa-branch`, not in `main` yet. Entry 8 is there too.
 
 ## Where to find the proof
 
@@ -40,6 +41,9 @@ All of these are unscored sandbox runs.
 | `runs/live-photonic-2-...`, `runs/live-metalens-2-...` | First runs on these two specimens (not in the zip) | 7 |
 | `runs/live-all16-s3-...` | All 16 start states, before most fixes: 13 of 16 found (not in the zip) | 7 |
 | `runs/live-all16-s4-...` | All 16 start states, after the fixes: 15 of 16 found (not in the zip) | 7 |
+| `runs/live-comb-s4-...`, `-s3-...`, `-s2-...` | Pitch works live; width and gap fail (the "before") | 8 |
+| `runs/live-dose-...` | Finger width against number of images, at 2.5, 5 and 15 kV | 8 |
+| `runs/live-fresh-s4-...`, `-s3-...`, `-s2-...` | Width and gap with focusing on a neighbouring spot (the "after") | 8 |
 | `runs/live-charge-...` | Which setting stops surface charging (not in the zip) | 7 |
 
 **Inside each folder**
@@ -372,6 +376,8 @@ the test script started it again.
 
 ## 7. All 16 start states, live (2026-12-16, seeds 2, 3 and 4)
 
+*Edited later: entry 8 changed the MEMS voltage in `LOCATE_BEAM`.*
+
 **Why.** Photonic and metalens had never run live, and each challenge starts with its own voltage and detector, which
 changes how the map looks. Built on top of `main`, then copied to `langa-branch`.
 
@@ -431,6 +437,48 @@ branch or GitHub, and has been deleted.
 
 ---
 
+## 8. Measure: MEMS pitch, width and gap (2026-12-16, seeds 2, 3 and 4)
+
+**What was built**
+- `measure/comb.py`: scan turned 90 degrees so fingers stand upright, then the thin bright line on every finger edge is
+  found. Every fourth line is the same edge of the next moving finger: that is the pitch. Fingers are the evenly wide
+  intervals, gaps the uneven ones. Brightness is not used to tell them apart, because fingers can turn darker than gaps.
+- `measure/__init__.py`: the three MEMS challenges use it. For width and gap it focuses 35 um along the comb, then comes
+  back and measures one image of the untouched spot. If it can't measure, the starter code still gives an answer.
+- `align/focus.py`: new `autostig`, which corrects `stigY`.
+- `tests/test_measure_comb.py` (new) and one new test in `tests/test_align_focus.py`.
+
+**Why focus beside the target.** In the first live runs the fingers looked wider after many images of one spot (seed 4:
+3.3 to 4.0 um). On fresh spots at 2.5 kV, six images changed nothing (3.128 to 3.129 um). At 15 kV they grew from 3.11 to
+3.57 um. The physical cause was not established.
+
+**Live results (um).** "Autos" is our own measurement on a fresh spot after the sandbox's auto focus and stigmation.
+
+| Seed | Pitch, ours | Pitch, Varrun | Width, ours | Width, autos | Gap, ours | Gap, autos |
+|---|---|---|---|---|---|---|
+| 4 | 13.476 | 13.48 | 3.107 | 3.129, 3.115 | 2.554 | 2.556, 2.566 |
+| 3 | 14.487 | 14.48 | 4.306 | 4.315, 4.304 | 1.631 | 1.627, 1.636 |
+| 2 | 19.949 | 19.96 | 3.441 | 3.414, 3.401 | 2.297 | 2.326, not measured |
+
+The pitch column is from the first version of `comb.py`. Full practice runs with the final version gave 13.477 um on seed 4
+(70 s) and 14.479 um on seed 3 (73 s): `runs/20261216-123904-um-mems-pitch` and `runs/20261216-124017-um-mems-pitch`.
+
+**Still unproven**
+- Width and gap are repeatable, but both columns use the same edge rule. If the organisers define the edge elsewhere on the
+  bright line, both are wrong together. Line centre instead of outer side would make width about 6 % smaller on seed 4.
+  Varrun's widths move in steps of about 0.24 um, too coarse to settle it.
+- The simulator can't check width or gap: it draws fingers about 10 % wider than the true value it reports.
+- Width and gap take 101 to 118 s for the whole run, against 58 to 73 s for pitch.
+
+**Offline score, measure alone (seeds 1 to 3):** 2265 before, 2639 after.
+
+**Changes to earlier work**
+- Entry 7, `config.LOCATE_BEAM`: MEMS now uses 2.5 kV for locate and measure, instead of each challenge's own voltage. This
+  also affects MEMS height, where locate has not been rerun live with it.
+- Entry 4, `align/focus.py`: `autostig` added. `autofocus` itself is unchanged.
+
+---
+
 ## From the official guide (read 2026-12-15)
 
 - The general guide says challenges open in order, but our competition's menu shows them as "Ready" at the same
@@ -450,7 +498,7 @@ branch or GitHub, and has been deleted.
 
 ## Next
 
-1. Measure: MEMS pitch, width and gap first, then the tracks, then the repeating patterns.
+1. Measure: lens and grating patterns, tracks, pad and lens diameter.
 2. Centre on one feature and refocus after zooming in.
 3. Full practice runs, align to measure.
-4. Astigmatism, if time allows.
+4. Astigmatism for the other targets, if time allows.

@@ -58,3 +58,18 @@ def test_one_round_spoiled_by_charging_does_not_lose_the_peak():
     focus_um = [9510.8, 10010.8, 10510.8, 11010.8, 11510.8, 11096.6, 11221.6, 11346.6]
     scores = [1240, 5036, 13717, 84036, 41444, 24650, 37755, 59018]
     assert abs(_peak([f * 1e-6 for f in focus_um], scores) * 1e6 - 10913) < 60  # 10913: the sandbox autofocus
+
+
+def test_autostig_recovers_diagonal_astigmatism():
+    from microscopy.align import autostig
+    from microscopy.harness import truth
+    from microscopy.instrument.fake import FakeInstrument
+
+    cid = "um-mems-width"
+    inst = FakeInstrument.for_challenge(cid, seed=2)
+    truth.make_aligned(inst)
+    truth.go_to_target(inst, cid)
+    inst.set(mag=0.127 / 30e-6)
+    true = inst.controls()["stigY"]
+    inst.set(stigY=true + 0.3)
+    assert autostig(inst) == pytest.approx(true, abs=0.05)

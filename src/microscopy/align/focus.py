@@ -109,3 +109,36 @@ def autofocus(inst: Instrument, span: float = 1e-3, steps: int = 5, refine: int 
     trace.emit("align", "autofocus", params={"focus": centre, "score": max(scores), "start": start},
                why=f"moved {(centre - start) * 1e6:+.0f} um to the sharpest edges")
     return float(max(scores))
+
+
+def autostig(inst: Instrument, span: float = 0.5) -> float:
+    """Remove the astigmatism that refocusing cannot: returns the stigY setting (8 images). Needs UPRIGHT edges.
+
+    Astigmatism gives different directions a different focus. With upright edges only, stigX just moves the best focus,
+    which autofocus handles. stigY smears them diagonally at every focus, so it is searched here: the same peak search
+    as focus, because blur grows with the distance from the right setting in the same way. Refocus afterwards.
+    """
+    start = float(keep_trying(inst.controls, "reading the stigmator")["stigY"])
+
+    def look(v: float) -> tuple[float, float]:
+        def set_and_image() -> np.ndarray:
+            inst.set(stigY=v)
+            return inst.acquire()[0]
+
+        return edge_score(keep_trying(set_and_image, "stigmator image"))
+
+    tried, scores, best_sure = [], [], -np.inf
+    centre, half = start, span
+    for n in (5, 3):
+        for v in (float(v) for v in np.clip(np.linspace(centre - half, centre + half, n), -1, 1)):
+            score, sure = look(v)
+            tried.append(v)
+            scores.append(score)
+            best_sure = max(best_sure, sure)
+        if best_sure < config.FOCUS_MIN_SIGNIFICANCE:
+            centre = start
+            break
+        centre, half = _peak(tried, scores), span / 5
+    keep_trying(lambda: inst.set(stigY=centre), "setting the stigmator")
+    trace.emit("align", "autostig", params={"stigY": centre, "start": start, "significance": best_sure})
+    return centre
