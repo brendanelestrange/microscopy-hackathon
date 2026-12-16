@@ -15,6 +15,7 @@ from microscopy.challenges import spec_for
 from microscopy.instrument import Instrument
 from microscopy.measure.comb import measure_comb
 from microscopy.measure.edges import Measurement, measure_feature
+from microscopy.measure.periodic import measure_period
 from microscopy.outage import keep_trying
 from microscopy.types import Briefing, Result
 
@@ -65,8 +66,30 @@ def _solve_comb(inst: Instrument, quantity: str) -> Result | None:
                   debug={"spread": spread, "strips": n})
 
 
+PERIOD_FOV_M = {"um-lens-period": 15e-6, "um-pic-grating-pitch": 15e-6}  # 15 to 30 rows in view, 15 nm pixels
+
+
+def _solve_period(inst: Instrument, challenge_id: str) -> Result | None:
+    """Lens pillar rows and grating teeth. Both already stand upright, so no scan rotation.
+
+    Focus again first: locate focuses on a 120 um view and ends up to 110 um off, which blurs these patterns away.
+    Focusing on the spot is fine here, because blur and beam marks do not change a spacing.
+    """
+    keep_trying(lambda: inst.set(mag=0.127 / PERIOD_FOV_M[challenge_id]), "view for measuring")
+    if align.autofocus(inst, span=1.6e-4, steps=9, refine=1):
+        align.autostig(inst)
+        align.autofocus(inst, span=2e-5, steps=3, refine=0)
+    img, ro = keep_trying(inst.acquire, "measuring image")
+    value, spread, n = measure_period(img, float(ro["pixel"]))
+    if not math.isfinite(value):
+        return None
+    return Result({"value": value}, 0.9 if spread < 0.002 else 0.4,
+                  f"spacing of the repeating pattern: {n} strips agree to {spread:.2%}", debug={"spread": spread, "strips": n})
+
+
 def solve(inst: Instrument, briefing: Briefing) -> Result:
-    """Answer: {"value": float in SI}. MEMS pitch, width and gap use comb.py; the rest is still the BASELINE:
+    """Answer: {"value": float in SI}. MEMS pitch, width and gap use comb.py, lens period and
+    grating pitch use periodic.py; the rest is still the BASELINE:
     zoom to a fixed FOV, one frame, threshold-edge runs."""
     spec = spec_for(briefing)
     if spec.specimen == "soimems" and spec.quantity in COMB_FOV_M:
@@ -75,6 +98,11 @@ def solve(inst: Instrument, briefing: Briefing) -> Result:
             trace.result("measure", res)
             return res
         keep_trying(lambda: inst.set(srot=0.0), "undoing the scan rotation")  # the baseline expects an unrotated view
+    if spec.challenge_id in PERIOD_FOV_M:
+        res = _solve_period(inst, spec.challenge_id)
+        if res is not None:
+            trace.result("measure", res)
+            return res
     inst.set(mag=0.127 / FOV_M.get(spec.challenge_id, 40e-6))
     img, ro = inst.acquire()
     m = measure_feature(img, ro, spec)

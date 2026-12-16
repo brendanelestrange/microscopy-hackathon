@@ -14,13 +14,14 @@ number; the orchestrator submits it. Each of the 16 challenges allows one attemp
 | Align: gun, aperture, stigmator centre | **Works live on all 4 specimens**: 32 of 32 runs at full beam (seeds 3 and 4) |
 | Align: astigmatism | `stigY` corrected for MEMS width and gap (entry 8). `stigX` not corrected |
 | Locate: finding the target | **15 of 16 live on seed 4**. The miss (MEMS pitch) was fixed and then found live |
-| Focus (end of locate) | Within 77 um of `autoFocus` on 13 of 16 (seed 4). M2, M3 and spiral are 180 to 780 um away, but look sharp |
+| Focus (end of locate) | Within 77 um of `autoFocus` on 13 of 16 (seed 4). M2, M3 and spiral are 180 to 780 um away, but look sharp. Close up, up to 110 um off, so lens and grating focus again (entry 9) |
 | Locate: fine centring on one finger / track / pillar | Not built |
 | Measure: MEMS pitch, width, gap | **Built and run live on seeds 2, 3, 4** (entry 8). Exact edge position for width and gap unconfirmed |
-| Measure: the other 13 | Still the starter code |
+| Measure: lens period, grating pitch | **Full practice runs work live on seeds 2 and 4** (entry 9) |
+| Measure: the other 11 | Still the starter code |
 
 Unscored sandbox only, no scored attempts used. Entries 1 to 6 are in `main` (Brendan merged them on 2026-12-16, pull request #6).
-Entry 7 is on `langa-branch`, not in `main` yet. Entry 8 is there too.
+Entry 7 is on `langa-branch`, not in `main` yet. Entries 8 and 9 are there too.
 
 ## Where to find the proof
 
@@ -44,6 +45,8 @@ All of these are unscored sandbox runs.
 | `runs/live-comb-s4-...`, `-s3-...`, `-s2-...` | Pitch works live; width and gap fail (the "before") | 8 |
 | `runs/live-dose-...` | Finger width against number of images, at 2.5, 5 and 15 kV | 8 |
 | `runs/live-fresh-s4-...`, `-s3-...`, `-s2-...` | Width and gap with focusing on a neighbouring spot (the "after") | 8 |
+| `runs/live-lattice-...` (four folders) | Lens and grating close-ups at several zooms, our focus against the sandbox autos | 9 |
+| `runs/20261216-1307...` to `-1314...` | Full practice runs of lens period and grating pitch | 9 |
 | `runs/live-charge-...` | Which setting stops surface charging (not in the zip) | 7 |
 
 **Inside each folder**
@@ -84,15 +87,20 @@ The scripts that made the live runs are in `docs/evidence/langa-sandbox-runs/liv
 | `src/microscopy/align/__init__.py` | Runs the align steps in order. No longer focuses | 1, 4 |
 | `src/microscopy/align/startup.py` | Checks vacuum and beam. Now survives outages | 6 |
 | `src/microscopy/align/column.py` | Sets the 8 gun, aperture and stigmator-centre knobs | 1, 3, 6 |
-| `src/microscopy/align/focus.py` | Autofocus, rewritten so noise no longer fools it | 4, 6 |
-| `src/microscopy/locate/__init__.py` | Map, recognise, move there, then focus | 2, 4, 6 |
+| `src/microscopy/align/focus.py` | Autofocus, rewritten so noise no longer fools it; `autostig` corrects `stigY` | 4, 6, 7, 8 |
+| `src/microscopy/locate/__init__.py` | Set the beam, map, recognise, move there, then focus | 2, 4, 6, 7 |
 | `src/microscopy/locate/overview.py` | Takes 2 images and joins them into the stage map | 2, 6 |
-| `src/microscopy/locate/recognise.py` | 8 shape recognisers, one per kind of target | 2, 3, 4 |
+| `src/microscopy/locate/recognise.py` | 8 shape recognisers, one per kind of target | 2, 3, 4, 7 |
 | `src/microscopy/locate/search.py` | The old search, kept for comparison only | 2 |
 | `src/microscopy/outage.py` | New: repeats a step when the server drops out | 6 |
-| `src/microscopy/config.py` | The tunable numbers for all of the above | 1 to 6 |
-| `tests/test_align_column.py`, `tests/test_locate_recognise.py` | Tests for column and locate | 1 to 6 |
-| `tests/test_align_focus.py`, `tests/test_outage.py`, `tests/data/` | New tests and their real images | 4, 6 |
+| `src/microscopy/config.py` | The tunable numbers for all of the above | 1 to 8 |
+| `src/microscopy/measure/__init__.py` | Picks the measuring method per challenge, focuses, measures | 8, 9 |
+| `src/microscopy/measure/comb.py` | New: MEMS pitch, width and gap from finger edges | 8 |
+| `src/microscopy/measure/periodic.py` | New: repeat spacing of pillars and grating teeth | 9 |
+| `src/microscopy/harness/truth.py` | Test helper: clears the beam shift before going to a target | 9 |
+| `tests/test_measure_comb.py`, `tests/test_measure_periodic.py` | New tests for measuring | 8, 9 |
+| `tests/test_align_column.py`, `tests/test_locate_recognise.py` | Tests for column and locate | 1 to 7 |
+| `tests/test_align_focus.py`, `tests/test_outage.py`, `tests/data/` | New tests and their real images | 4, 6, 7, 8 |
 | `tests/conftest.py` | The team's test stub gained `state()` | 1 |
 
 To see the exact lines: `git show 6b0d233` for entries 1 to 3, `git diff 6b0d233 langa-branch -- src tests` for everything since.
@@ -479,6 +487,40 @@ The pitch column is from the first version of `comb.py`. Full practice runs with
 
 ---
 
+## 9. Measure: lens period and grating pitch (2026-12-16, seeds 2 and 4)
+
+**What was built**
+- `measure/periodic.py`: splits the averaged line profile into waves and finds the repeat spacing. On the grating the
+  strongest wave is an overtone, at a third of the true spacing, so it looks for the longest spacing whose whole family of
+  overtones is visible.
+- `measure/__init__.py`: both challenges zoom to 15 um, focus and stigmate again (20 images), then measure one image.
+- `tests/test_measure_periodic.py` (new).
+
+**Why focus again.** Locate focuses on a 120 um view. That left it up to 110 um off, and the grating was invisible close up.
+
+**Live results (um).** "Autos" is our own measurement after the sandbox's auto focus and stigmation.
+
+| Challenge | Seed | Full practice run | Autos | Difference | Time |
+|---|---|---|---|---|---|
+| Lens period (1.5 % allowed) | 2 | 0.4497 | 0.4491 | 0.13 % | 113 s |
+| Lens period | 4 | 0.4684 | 0.4690 | 0.13 % | 154 s |
+| Grating pitch (1 % allowed) | 2 | 0.8693 | 0.8681 | 0.14 % | 130 s |
+| Grating pitch | 4 | 1.0279 | 1.0280 | 0.01 % | 123 s |
+
+**Still unproven:** there is no independent reference for these two on the live chips, only agreement with ourselves across
+zooms and focus settings. On the simulator, where the truth is known, all six cases are within 0.03 % when in focus.
+
+**Offline score, measure alone (seeds 1 to 3, both with the corrected test helper below):** 2970 with the starter code, 4304
+now.
+
+**Slow part:** the second focusing takes 20 of the run's 37 images.
+
+**Changes to earlier work**
+- `harness/truth.py` (Brendan's): `go_to_target` now also clears the beam shift, as locate does. Before, small targets were
+  out of view in the measure-only benchmark, so older measure-only scores are not comparable with new ones.
+
+---
+
 ## From the official guide (read 2026-12-15)
 
 - The general guide says challenges open in order, but our competition's menu shows them as "Ready" at the same
@@ -498,7 +540,7 @@ The pitch column is from the first version of `comb.py`. Full practice runs with
 
 ## Next
 
-1. Measure: lens and grating patterns, tracks, pad and lens diameter.
+1. Measure: spiral pitch, tracks, pad and lens diameter.
 2. Centre on one feature and refocus after zooming in.
 3. Full practice runs, align to measure.
 4. Astigmatism for the other targets, if time allows.
