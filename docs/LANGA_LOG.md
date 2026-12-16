@@ -28,8 +28,9 @@ Entries 1 to 3 are commit 6b0d233; entries 4 to 6 came in the next one.
 
 ## Where to find the proof
 
-**Teammates:** unzip `docs/evidence/langa-sandbox-runs.zip` into `runs/`, and every path below works. (Git ignores `runs/`
-itself.)
+**Teammates:** the evidence zip (43 MB) is kept out of main so every clone stays small. Get it from the `langa-branch`
+branch: `git show 12a7975:docs/evidence/langa-sandbox-runs.zip > langa-sandbox-runs.zip`, then unzip it into `runs/`, and
+every path below works. (Git ignores `runs/` itself.)
 All of these are unscored sandbox runs.
 
 | Run folder | What it proves | Entry |

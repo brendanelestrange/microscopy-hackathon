@@ -1,8 +1,9 @@
 """Keep going when the server drops out.
 
 WHY: live sandbox runs kept hitting "server busy" (503) for minutes and requests that never got a reply. The
-instrument client retries a 503 five times and a timeout not at all, then raises, and one raised error ended the
-whole align or locate stage.
+instrument client now resends single requests through 429/503 until its deadline (Instrument.retry_until_s), but an
+error that does get through (a lost reply to `act`, or a session restored in an older state) used to end the whole
+align or locate stage. This module repeats the whole step instead.
 
 HOW TO USE: wrap a complete step, "set the view AND read it", not only the read:
 

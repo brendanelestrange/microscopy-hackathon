@@ -82,7 +82,8 @@ def break_server(inst, first_bad_write, bad_writes, status=503):
 @pytest.mark.parametrize("write", [8, 11, 18])  # during the gun, aperture and stigmator-centre search
 def test_recovers_from_an_outage(write):
     inst = FakeInstrument.for_challenge("um-asic-pad", seed=2)
-    break_server(inst, write, 5)  # 5 = every retry the client makes, so the error reaches align
+    inst.retry_until_s = 0  # client gives up at once, so the error reaches align's own outage recovery
+    break_server(inst, write, 5)
     align.align_column(inst)
     err = inst.s.errors()
     assert inst.s.transmission() > 0.95
@@ -93,6 +94,7 @@ def test_recovers_from_an_outage(write):
 def test_server_that_stays_down_still_raises(monkeypatch):
     monkeypatch.setattr(config, "OUTAGE_PATIENCE_S", 0.05)
     inst = FakeInstrument.for_challenge("um-asic-pad", seed=2)
+    inst.retry_until_s = 0  # client gives up at once, so only align's outage patience is tested
     break_server(inst, 8, 10_000)
     with pytest.raises(FakeTwinError):
         align.align_column(inst)
