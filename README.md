@@ -102,7 +102,7 @@ a live submit still needs the y/N confirm. Refusal, API error or timeout falls b
 Credentials:
 
 ```bash
-ant auth login   # or set ANTHROPIC_API_KEY in .env
+ant auth login   # or set ANTHROPIC_API_KEY (+ ANTHROPIC_WORKSPACE_ID if the key spans workspaces) in .env
 ```
 
 If Claude Code warns that its own `/login` is expiring or has ended, run `/login` there first. Otherwise

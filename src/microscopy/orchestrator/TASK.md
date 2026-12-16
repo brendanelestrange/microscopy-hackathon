@@ -24,7 +24,20 @@ Every module's public API, `microscopy.trace`, `microscopy.scoring`, Anthropic S
 est_live_s. Agent: also tokens and LLM latency (in the trace).
 
 ## Baseline (fake, seeds 1-3) - scripted: expected score 0 (locate misses, so measure measures the wrong thing)
-Agent mode is wired and tested offline (ScriptedLLM / cassettes); no real Claude numbers yet.
+Agent mode is wired and tested offline (ScriptedLLM / cassettes).
+
+First real Claude numbers (2026-12-16, fake, seed 1, all 16, opus-5-5 effort low):
+| mode | correct | expected score | est_live_s |
+|---|---|---|---|
+| scripted | 2/16 (asic-pad, lens-diameter) | 1228 | 126 |
+| agent | 4/16 (+ pic-grating-pitch, pic-spiral-pitch) | 2011 | 128-340 |
+Agent is overconfident: wrong answers at conf 0.55-0.75. LLM latency (9-96 s/run on fake) is on top of est_live_s.
+One seed only: rerun on seeds 1-4 before trusting the gap.
+
+## Answer guarantee
+- Align/locate stop `FINAL_STAGE_RESERVE_S` before `SUBMIT_DEADLINE_S`; measure starts any time before it.
+- Measure raises / NaN / skipped -> `fallback_result` submits `measure.FALLBACK_VALUE` (conf 0). `finalize` still refuses invalid answers.
+- Agent without a proposal -> its last tool measurement; none -> scripted measure -> placeholder.
 
 ## Open items
 - Record real Claude cassettes on the fake, compare `--mode agent` vs scripted in the harness, effort low vs medium.
