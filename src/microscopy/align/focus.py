@@ -17,7 +17,6 @@ import numpy as np
 from scipy import ndimage
 
 from microscopy import config, trace
-from microscopy.align.column import parabola_peak_offset
 from microscopy.instrument import Instrument
 from microscopy.outage import keep_trying
 
@@ -50,16 +49,24 @@ def edge_score(img: np.ndarray) -> tuple[float, float]:
 
 
 def _peak(focuses: list[float], scores: list[float]) -> float:
-    """Focus at the peak, calculated from the best reading and its two neighbours.
+    """Focus at the peak, calculated from the best reading so far and its two neighbours.
+
+    Pass EVERY reading, not only the last round. Live on photonic, surface charge changed the image between
+    rounds, one round went the wrong way, and the search never returned to its better earlier reading.
 
     Blur grows with the distance from focus, and an edge's score falls as 1 / blur. So 1 / score^2 is a parabola
     in focus; its lowest point is the answer, even when that lies between the readings.
     """
-    i = int(np.clip(np.argmax(scores), 1, len(scores) - 2))
+    order = np.argsort(focuses)
+    f, s = np.asarray(focuses)[order], np.asarray(scores)[order]
+    i = int(np.clip(np.argmax(s), 1, len(s) - 2))
     floor = max(scores) * 1e-3  # far from focus the score can be zero or negative
-    left, mid, right = (-(max(scores) / max(scores[j], floor)) ** 2 for j in (i - 1, i, i + 1))
-    step = focuses[i + 1] - focuses[i]
-    return focuses[i] + float(np.clip(parabola_peak_offset(left, mid, right, step), -step, step))
+    near = slice(i - 1, i + 2)
+    x, y = (f[near] - f[i]) * 1e6, (max(scores) / np.maximum(s[near], floor)) ** 2  # um, so the fit is well scaled
+    curve, slope, _ = np.polyfit(x, y, 2)
+    if curve <= 0:  # no dip: keep the best reading
+        return float(f[np.argmax(s)])
+    return float(f[i] + np.clip(-slope / (2 * curve), x[0], x[-1]) * 1e-6)
 
 
 def autofocus(inst: Instrument, span: float = 1e-3, steps: int = 5, refine: int = 2) -> float:
@@ -82,20 +89,56 @@ def autofocus(inst: Instrument, span: float = 1e-3, steps: int = 5, refine: int 
 
     centre, half = start, span
     best_sure = -np.inf
+    tried: list[float] = []
+    scores: list[float] = []
     for round_ in range(refine + 1):
         n = max(steps, 3) if round_ == 0 else 3
         focuses = [float(f) for f in np.clip(np.linspace(centre - half, centre + half, n), FOCUS_MIN, FOCUS_MAX)]
         looks = [look(f) for f in focuses]
-        scores = [s for s, _ in looks]
+        tried += focuses
+        scores += [s for s, _ in looks]
         best_sure = max(best_sure, *(sure for _, sure in looks))
         if best_sure < config.FOCUS_MIN_SIGNIFICANCE:
             keep_trying(lambda: inst.set(focus=start), "restoring the focus")
             trace.emit("align", "autofocus", params={"focus": start, "significance": best_sure},
                        why="nothing in view to focus on: left the focus unchanged")
             return 0.0
-        centre = _peak(focuses, scores)
+        centre = _peak(tried, scores)
         half = (focuses[1] - focuses[0]) / 4
     keep_trying(lambda: inst.set(focus=centre), "setting the focus")
     trace.emit("align", "autofocus", params={"focus": centre, "score": max(scores), "start": start},
                why=f"moved {(centre - start) * 1e6:+.0f} um to the sharpest edges")
     return float(max(scores))
+
+
+def autostig(inst: Instrument, span: float = 0.5) -> float:
+    """Remove the astigmatism that refocusing cannot: returns the stigY setting (8 images). Needs UPRIGHT edges.
+
+    Astigmatism gives different directions a different focus. With upright edges only, stigX just moves the best focus,
+    which autofocus handles. stigY smears them diagonally at every focus, so it is searched here: the same peak search
+    as focus, because blur grows with the distance from the right setting in the same way. Refocus afterwards.
+    """
+    start = float(keep_trying(inst.controls, "reading the stigmator")["stigY"])
+
+    def look(v: float) -> tuple[float, float]:
+        def set_and_image() -> np.ndarray:
+            inst.set(stigY=v)
+            return inst.acquire()[0]
+
+        return edge_score(keep_trying(set_and_image, "stigmator image"))
+
+    tried, scores, best_sure = [], [], -np.inf
+    centre, half = start, span
+    for n in (5, 3):
+        for v in (float(v) for v in np.clip(np.linspace(centre - half, centre + half, n), -1, 1)):
+            score, sure = look(v)
+            tried.append(v)
+            scores.append(score)
+            best_sure = max(best_sure, sure)
+        if best_sure < config.FOCUS_MIN_SIGNIFICANCE:
+            centre = start
+            break
+        centre, half = _peak(tried, scores), span / 5
+    keep_trying(lambda: inst.set(stigY=centre), "setting the stigmator")
+    trace.emit("align", "autostig", params={"stigY": centre, "start": start, "significance": best_sure})
+    return centre

@@ -53,6 +53,7 @@ def go_to_target(inst: Instrument, challenge_id: str) -> bool:
     t = target(inst, challenge_id)
     if math.isnan(t["x"]):
         return False
-    inst.set(srot=0.0, rot=0.0, tilt=0.0)
+    # The start state's beam shift (up to 18 um) would push small targets out of view; locate clears it too.
+    inst.set(srot=0.0, rot=0.0, tilt=0.0, bsX=0.0, bsY=0.0)
     inst.move_to(t["x"], t["y"])
     return True

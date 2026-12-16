@@ -7,18 +7,19 @@ unlocked: use them as ground truth (see TASK.md).
 Public API (locate, measure and the agent call these: keep the signatures):
     ensure_imaging(inst) -> None        vacuum + beam on + usable image
     autofocus(inst) -> float            focus on what is in view, returns the edge score (0 = nothing there)
+    autostig(inst) -> float             remove diagonal astigmatism (upright edges in view), returns stigY
     align_column(inst) -> dict          source/aperture/stig-centre; returns panel meters
     solve(inst, briefing) -> Result     whole align stage; answer is always {}
 """
 
 from microscopy import trace
 from microscopy.align.column import align_column
-from microscopy.align.focus import autofocus
+from microscopy.align.focus import autofocus, autostig
 from microscopy.align.startup import ensure_imaging
 from microscopy.instrument import Instrument
 from microscopy.types import Briefing, Result
 
-__all__ = ["align_column", "autofocus", "ensure_imaging", "solve"]
+__all__ = ["align_column", "autofocus", "autostig", "ensure_imaging", "solve"]
 
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
