@@ -32,6 +32,13 @@ Files: `client.py` (Instrument, Ledger, connect), `fake.py` (FakeSession physics
 - `LIVE_S_PER_REQUEST = 1.5` in config.py, measured live 2026-12-15 (set ~0.7 s, acquire ~2.15 s, 1 case on a loaded
   server). So the fake pipeline's 70 requests is ~105 s live, not 17.5 s. Re-measure when the server is quiet.
 
+## Retries (a busy server never ends a run)
+- 429 / 503 (`busy`, `capacity`, `rate_limited`) are resent with no attempt limit, after Retry-After. So are network
+  errors and 502/504, except `act` (resent only if the connection was never made).
+- Calls give up at `config.RETRY_UNTIL_S` (= SUBMIT_DEADLINE_S, local elapsed) and raise: the stage fails soft and
+  `finalize` still runs. `submit` keeps trying until `SUBMIT_RETRY_UNTIL_S`. `connect()` retries for `CONNECT_RETRY_S`.
+- Ledger: `retries`, `stalled_s`; each non-429 retry is a `retry` trace event.
+
 ## Open items
 - Record more fixture seeds (`scripts/record.py --seeds 2 3`), upload with `scripts/pack_fixtures.py --upload`.
 - Geometry with scan rotation / stage rotation / tilt is unverified (`imaging/geometry.py` raises on srot != 0).
