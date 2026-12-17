@@ -31,11 +31,21 @@ BLOCK_ROWS = 48  # rows per aligned block: long enough to beat shot noise, short
 MAX_TILT_DEG = 3.0
 
 
-def orientation(a: np.ndarray) -> str:
-    """'V' if the tracks run along columns (intensity varies along x), else 'H'."""
-    g = ndimage.gaussian_filter(np.asarray(a, np.float64), 1.5)
-    gy, gx = np.gradient(g)
-    return "V" if float(np.mean(gx * gx)) >= float(np.mean(gy * gy)) else "H"
+def orientation(a: np.ndarray, block: int = 48) -> str:
+    """'V' if the tracks run along columns (stripes vary along x), else 'H'.
+
+    Stripe contrast of profiles, not gradient energy: at short dwell, pixel noise and single-row scan streaks
+    outweigh the stripes in |grad|^2 (sandbox M1 at 16k x, dwell 5e-7, read 'H' on upright tracks). V = column-mean
+    contrast within row blocks (drift shear cannot cancel it); H = row-mean contrast after a 3-row median
+    (removes the streaks).
+    """
+    a = np.asarray(a, np.float64)
+    h = a.shape[0]
+    v = [np.var(a[r:r + block].mean(axis=0)) for r in range(0, h - block + 1, block)] or [np.var(a.mean(axis=0))]
+    rows = ndimage.median_filter(a, size=(3, 1)).mean(axis=1)
+    hh = np.var(rows - ndimage.uniform_filter1d(rows, 64))
+    noise = np.var(a[:, ::2] - a[:, 1::2]) / 2 / max(block, 1)  # what a column mean of `block` rows keeps of noise
+    return "V" if float(np.median(v)) - noise >= hh else "H"
 
 
 def _shift(ref: np.ndarray, p: np.ndarray, max_shift: int) -> float:
@@ -80,7 +90,34 @@ def aligned_profile(a: np.ndarray, max_shift: int = 64) -> tuple[np.ndarray, np.
     return prof, clip, {"n_blocks": nb, "shift_span_px": float(sh.max() - sh.min()), "shifts": sh.round(2).tolist()}
 
 
-def _peaks(d: np.ndarray, sign: float, rel: float) -> list[float]:
+def fft_period(f: np.ndarray, min_px: float = 4.0) -> float:
+    """Period (px) of the strongest component of a profile, parabolic peak refinement; nan if none."""
+    g = np.asarray(f, np.float64)
+    g = g - g.mean()
+    p = np.abs(np.fft.rfft(g * np.hanning(g.size))) ** 2
+    k0 = max(2, int(g.size / (g.size / 2)))
+    kmax = int(g.size / min_px)
+    if kmax <= k0 + 1:
+        return math.nan
+    k = k0 + int(np.argmax(p[k0:kmax]))
+    # sharp steps and rims put strong power in harmonics (live M4 fresh frame: 5th harmonic won): if a sub-multiple
+    # of the peak frequency has real power, it is the fundamental. Largest divisor first.
+    for div in (6, 5, 4, 3, 2):
+        kk = k / div
+        if kk < k0:
+            continue
+        j0, j1 = max(k0, int(kk) - 1), int(kk) + 2
+        if p[j0:j1].max() >= 0.1 * p[k]:
+            k = j0 + int(np.argmax(p[j0:j1]))
+            break
+    if 1 <= k < p.size - 1 and p[k - 1] > 0 and p[k + 1] > 0:
+        y0, y1, y2 = np.log(p[k - 1:k + 2])
+        den = y0 - 2 * y1 + y2
+        k = k + (0.5 * (y0 - y2) / den if den < 0 else 0.0)
+    return g.size / k
+
+
+def _peaks(d: np.ndarray, sign: float, rel: float, min_sep: float = 2.0) -> list[float]:
     """Sub-pixel local extrema of sign*d above rel * its 99.5th percentile (parabolic refinement)."""
     e = sign * d
     thr = rel * float(np.nanpercentile(e, 99.5))
@@ -89,11 +126,18 @@ def _peaks(d: np.ndarray, sign: float, rel: float) -> list[float]:
         if e[k] >= thr and e[k] == np.max(e[k - 2:k + 3]):
             y0, y1, y2 = e[k - 1], e[k], e[k + 1]
             den = y0 - 2 * y1 + y2
-            out.append(k + (0.5 * (y0 - y2) / den if den < 0 else 0.0))
-    return out
+            out.append((k + (0.5 * (y0 - y2) / den if den < 0 else 0.0), e[k]))
+    keep: list[tuple[float, float]] = []  # of steps closer than min_sep, keep the stronger (noise doublets)
+    for x, v in out:
+        if keep and x - keep[-1][0] < min_sep:
+            if v > keep[-1][1]:
+                keep[-1] = (x, v)
+        else:
+            keep.append((x, v))
+    return [x for x, _ in keep]
 
 
-def step_edges(f: np.ndarray, smooth: float = 0.8, rel: float = 0.35) -> dict:
+def step_edges(f: np.ndarray, smooth: float = 0.8, rel: float = 0.35, period: float = math.nan) -> dict:
     """Bright-track widths between sharp rising and falling steps (derivative extrema).
 
     Live track profiles are a flat-topped plateau with sharp steps, flanked by a slow halo ramp in the space and
@@ -104,7 +148,8 @@ def step_edges(f: np.ndarray, smooth: float = 0.8, rel: float = 0.35) -> dict:
     """
     f = np.asarray(f, np.float64)
     d = np.gradient(ndimage.gaussian_filter1d(f, smooth))
-    up, dn = _peaks(d, 1.0, rel), _peaks(d, -1.0, rel)
+    sep = 0.2 * period if math.isfinite(period) else 2.0
+    up, dn = _peaks(d, 1.0, rel, sep), _peaks(d, -1.0, rel, sep)
     W, G = [], []
     for u in up:  # a track: rising step, then the next falling step before the next rising one
         nd = [x for x in dn if x > u]
@@ -124,10 +169,13 @@ def step_edges(f: np.ndarray, smooth: float = 0.8, rel: float = 0.35) -> dict:
     return {"W": W, "G": G, "n_up": len(up), "n_dn": len(dn)}
 
 
-def track_frame(img: np.ndarray, pixel: float, min_tracks: int = 3) -> dict:
-    """Bright-track width (median over tracks) of one frame. Keys: ok, W_px, G_px, P_px, n, W_m, orient, ..."""
+def track_frame(img: np.ndarray, pixel: float, min_tracks: int = 3, orient: str | None = None) -> dict:
+    """Bright-track width (median over tracks) of one frame. Keys: ok, W_px, G_px, P_px, n, W_m, orient, ...
+
+    orient: "V" or "H" when the caller knows it (the M solver turns the scan so tracks are "V"); None guesses.
+    """
     a = np.asarray(img, np.float64)
-    orient = orientation(a)
+    orient = orient or orientation(a)
     if orient == "H":
         a = a.T
     prof, clip, info = aligned_profile(a)
@@ -136,16 +184,33 @@ def track_frame(img: np.ndarray, pixel: float, min_tracks: int = 3) -> dict:
         return {"ok": False, "why": "profile too short after alignment", "orient": orient}
     x0 = int(np.argmax(valid))
     x1 = len(valid) - int(np.argmax(valid[::-1]))
-    st = step_edges(prof[x0:x1])
+    f = prof[x0:x1]
+    P = fft_period(f)
+    # Smoothing that suits the frame: rimmed, sharp live frames need little (sigma 3 turns a rim into the track),
+    # noisy short-dwell frames need more (noise splits tracks). A right edge set tiles the period, W + G = P, so
+    # keep the sigma whose result tiles it best (then the lower spread).
+    best = None
+    for smooth in (0.8, 1.5, 3.0):
+        cand = step_edges(f, smooth=smooth, period=P)
+        if cand["W"].size < min_tracks or cand["G"].size == 0:
+            continue
+        wg = (float(np.median(cand["W"])) + float(np.median(cand["G"]))) / P if math.isfinite(P) else 1.0
+        key = (round(abs(wg - 1), 2), float(np.std(cand["W"]) / np.median(cand["W"])))
+        if best is None or key < best[0]:
+            best = (key, cand, smooth)
+    st = best[1] if best else step_edges(f, period=P)
     W, G = st["W"], st["G"]
     if W.size < min_tracks:
         return {"ok": False, "why": f"{W.size} tracks with two clean steps", "orient": orient,
                 "clipped": float(np.mean(clip[x0:x1] >= 0.5))}
     Wm = float(np.median(W))
     Gm = float(np.median(G)) if G.size else math.nan
-    return {"ok": True, "orient": orient, "W_px": Wm, "G_px": Gm, "P_px": Wm + Gm, "n": int(W.size),
+    if not math.isfinite(P):
+        P = Wm + Gm
+    return {"ok": True, "orient": orient, "W_px": Wm, "G_px": Gm, "P_px": P, "n": int(W.size),
+            "WG_over_P": (Wm + Gm) / P, "smooth": best[2] if best else 0.8,
             "W_spread": float(np.std(W) / Wm), "clipped": float(np.mean(clip[x0:x1] >= 0.5)), "pixel": pixel,
-            "W_m": Wm * pixel, "P_m": (Wm + Gm) * pixel, **info}
+            "W_m": Wm * pixel, "P_m": P * pixel, **info}
 
 
 def zero_dose(widths: list[float]) -> tuple[float, float]:

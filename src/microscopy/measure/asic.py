@@ -255,7 +255,7 @@ def window_bands(img: np.ndarray, pixel: float, strip: int = STRIP) -> dict:
 def _measure_site(inst: Instrument, what: str) -> dict:
     m = _api()
     img, ro = m._frame(inst, what)
-    out = tracks.track_frame(img, m._pixel(ro))
+    out = tracks.track_frame(img, m._pixel(ro), orient="V")  # the scan was turned so tracks run up and down
     trace.emit("measure", "track_site", params={k: out.get(k) for k in ("ok", "W_m", "P_m", "n", "W_spread",
                                                                           "clipped", "orient", "why")})
     return out
@@ -306,23 +306,23 @@ def solve_track(inst: Instrument, level: int) -> Result:
     if want == "H" and abs(applied - srot) > 0.05:  # out of range: the other quarter turn is just as upright
         m._set(inst, "tracks upright (other sign)", srot=-math.pi / 2)
     img, ro = m._frame(inst, "probe frame 30 um")
-    pr = tracks.track_frame(img, m._pixel(ro))
+    pr = tracks.track_frame(img, m._pixel(ro), orient="V")
     if not pr.get("ok"):
         f = m.focus_ladder(inst, 3.0, 300.0)
         img, ro = m._frame(inst, "probe frame after focus")
-        pr = tracks.track_frame(img, m._pixel(ro))
+        pr = tracks.track_frame(img, m._pixel(ro), orient="V")
         trace.emit("measure", "probe_focus", params=f)
     if not pr.get("ok"):
         return Result({}, 0.0, f"no tracks at the probe site ({pr.get('why')})", debug={"bands": wb, "probe": pr})
     W0, P0 = pr["W_m"], pr["P_m"]
-    g.check("upright", pr["orient"] == "V")
+    g.check("upright", tracks.orientation(img) == "V")
     # 3. measuring view, tuned at the probe site
     hfw = float(np.clip(1024 * W0 / TRACK_PX, 4e-6, 60e-6))
     m._set(inst, "measuring view (probe site)", mag=0.127 / hfw, dwell=MEASURE_DWELL_T)
     pmin, pmax = 0.6 * P0 / (hfw / 1024), 1.6 * P0 / (hfw / 1024)
     m.focus_ladder(inst, max(pmin, 3.0), pmax)
     img, ro = exposure.unclipped_frame(inst)
-    tune = tracks.track_frame(img, m._pixel(ro))
+    tune = tracks.track_frame(img, m._pixel(ro), orient="V")
     # 4. fresh sites
     m._set(inst, "site A", stageY=y0)
     a1 = _measure_site(inst, "site A frame 1")
