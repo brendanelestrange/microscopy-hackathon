@@ -35,6 +35,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -124,6 +125,10 @@ class FileTracer(MemoryTracer):
 
         name = f"frames/{self._n_img:05d}.png"
         Image.fromarray(view8(img, self.image_max_px)).save(self.run_dir / name)
+        if os.environ.get("MICROSCOPY_RAW_FRAMES") == "1":  # full-res 16-bit copy, e.g. for training data
+            raw = self.run_dir / "frames_raw"
+            raw.mkdir(exist_ok=True)
+            Image.fromarray(np.ascontiguousarray(img).astype(np.uint16)).save(raw / f"{self._n_img:05d}.png")
         self._n_img += 1
         return name
 
