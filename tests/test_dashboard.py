@@ -205,3 +205,15 @@ def test_app_renders_history_and_run_panel(monkeypatch, tmp_path):
     at.session_state["view"] = "History"
     at.run()
     assert not at.exception, at.exception
+
+
+def test_theme_reload_url_keeps_trace_and_view(tmp_path):
+    run = _write_trace(tmp_path / "20261217-100000-um-asic-pad", [_ev(0, "align", "probe")])
+    key = data.trace_key(run, tmp_path)
+    assert key == "20261217-100000-um-asic-pad" and data.trace_key(EXAMPLE, tmp_path) == "example"
+    assert data.trace_from_key(key, [EXAMPLE, run], tmp_path) == run
+    assert data.trace_from_key("example", [EXAMPLE, run], tmp_path) == EXAMPLE
+    assert data.trace_from_key("gone", [run], tmp_path) is None and data.trace_from_key(None, [run], tmp_path) is None
+    assert data.theme_query(True, key, "History") == \
+        "?embed_options=dark_theme&trace=20261217-100000-um-asic-pad&view=History"
+    assert data.theme_query(False) == "?embed_options=light_theme"

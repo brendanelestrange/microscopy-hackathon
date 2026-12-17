@@ -13,6 +13,7 @@ import re
 import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlencode
 
 from microscopy import challenges, config, trace
 
@@ -252,3 +253,30 @@ def is_run(path: Path, runs_dir: Path = config.RUNS_DIR) -> bool:
 def history(runs_dir: Path = config.RUNS_DIR) -> list[dict]:
     """One row per orchestrator run in runs_dir, newest first."""
     return [run_summary(p) for p in list_traces(runs_dir) if is_run(p, runs_dir)]
+
+
+# ---- dark mode: Streamlit picks its theme when the page loads (?embed_options=dark_theme | light_theme), so the
+# toggle reloads the page and carries the open trace and view through the reload in the URL.
+
+def trace_key(path: Path, runs_dir: Path = config.RUNS_DIR) -> str:
+    """Short, URL-safe id of a trace: its run dir relative to runs/, or 'example'."""
+    if path == EXAMPLE:
+        return "example"
+    try:
+        return path.parent.relative_to(runs_dir).as_posix()
+    except ValueError:
+        return path.parent.name
+
+
+def trace_from_key(key: str | None, traces: list[Path], runs_dir: Path = config.RUNS_DIR) -> Path | None:
+    return next((p for p in traces if key is not None and trace_key(p, runs_dir) == key), None)
+
+
+def theme_query(dark: bool, trace: str | None = None, view: str | None = None) -> str:
+    """Query string that reloads the page in the chosen theme, on the same trace and view."""
+    params = {"embed_options": "dark_theme" if dark else "light_theme"}
+    if trace:
+        params["trace"] = trace
+    if view:
+        params["view"] = view
+    return "?" + urlencode(params)

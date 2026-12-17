@@ -9,6 +9,7 @@ No API key needed for --source fake.
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import time
@@ -32,6 +33,11 @@ for key in ("trace", "live", "view"):
         ss[key] = ss.pop(f"next_{key}")
 ss.setdefault("view", "Run")
 ss.setdefault("live", False)
+if "restored" not in ss:  # first run of this page: reopen what the dark-mode reload carried in the URL
+    ss.restored = True
+    ss.restore_trace = st.query_params.pop("trace", None)
+    if st.query_params.get("view") in ("Run", "History"):
+        ss.view = st.query_params.pop("view")
 
 
 @st.cache_resource
@@ -145,8 +151,24 @@ with st.sidebar:
     st.divider()
     st.header("Watch")
     traces = list_traces()
+    if (back := data.trace_from_key(ss.pop("restore_trace", None), traces)) is not None:
+        ss.trace = back
     if traces and ss.get("trace") not in traces:
         ss.pop("trace", None)
+
+
+def dark_mode_toggle(trace: Path | None, view: str) -> None:
+    """Streamlit picks its theme when the page loads, so switching reloads the page (same trace and view)."""
+    st.divider()
+    is_dark = st.context.theme.type == "dark"
+    busy = job_running()
+    want = st.toggle("Dark mode", value=is_dark, disabled=busy,
+                     help="Wait for your run to finish: switching reloads the page." if busy else
+                          "Reloads the page in the other theme, on the same trace.")
+    if want != is_dark:
+        q = data.theme_query(want, data.trace_key(trace) if trace else None, view)
+        st.html(f"<script>window.location.replace(window.location.pathname + {json.dumps(q)});</script>",
+                unsafe_allow_javascript=True)
 
 
 def label(p: Path) -> str:
@@ -162,12 +184,15 @@ st.title("SEM metrology agent")
 
 if not traces:
     st.info("No runs yet. Pick a challenge in the sidebar and press **Run**.")
+    with st.sidebar:
+        dark_mode_toggle(None, view)
     st.stop()
 
 with st.sidebar:
     path = st.selectbox("Trace", traces, format_func=label, key="trace")
     live = st.toggle("Live (follow the file)", key="live")
     refresh_s = st.slider("Refresh every [s]", 0.5, 5.0, 1.0, disabled=not live)
+    dark_mode_toggle(path, view)
 
 
 # ---- Run view ------------------------------------------------------------------------------------------
@@ -235,8 +260,8 @@ def confidence_chart(events: list[dict]) -> None:
         x=alt.X("t:Q", title="time since start [s]"),
         y=alt.Y("confidence:Q", title="confidence", scale=alt.Scale(domain=[0, 1])),
         color=alt.Color("module:N", title="module"), tooltip=["t", "module", "confidence"])
-    rule = alt.Chart(pd.DataFrame({"stop": [config.SUBMIT_CONFIDENCE]})).mark_rule(strokeDash=[4, 4]).encode(
-        y="stop:Q")
+    rule = alt.Chart(pd.DataFrame({"stop": [config.SUBMIT_CONFIDENCE]})).mark_rule(
+        strokeDash=[4, 4], color="#888888").encode(y="stop:Q")  # gray reads in light and dark mode
     st.altair_chart((lines + rule).properties(height=220, title="confidence vs time (dashed: stop refining)"),
                     use_container_width=True)
 
