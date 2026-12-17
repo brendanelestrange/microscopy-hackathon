@@ -19,6 +19,11 @@ from microscopy import config
 DEFAULT_URL = "https://virtual-sem-hackathon.bracara-photonics.com"
 WRITE_CALLS = {"set", "act", "submit"}  # count against the run's action budget; wait does not
 NOT_IDEMPOTENT = {"act"}  # resent only if the request surely never reached the server
+FRAME_MARGIN_S = 0.05  # extra instrument time after a frame, as semtwin's Session.acquire
+# Controls that cannot change the frame time (scan time = pixels x dwell). Setting any other key forgets the cached
+# frame time; acquire also checks the frame time the wait reports, so a wrong entry here costs one extra wait, not a frame.
+FRAME_TIME_SAFE = {"focus", "stigX", "stigY", "stageX", "stageY", "mag", "srot", "rot", "tilt", "brightness",
+                   "contrast", "gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY", "bsX", "bsY"}
 
 
 def _transport_error(e: BaseException) -> tuple[bool, bool]:
@@ -129,6 +134,7 @@ class Instrument:
         self.blocked_actions: set[str] = set()
         self._last = 0.0
         self._alarm_was_on = False
+        self._frame_time: float | None = None  # last frameTime the server reported; None = unknown
 
     def _trace(self, kind: str, data: dict) -> None:
         from microscopy import trace
@@ -180,6 +186,8 @@ class Instrument:
         if run := payload.get("run"):
             self.ledger.run = run
         ro = payload.get("readouts", payload)
+        if ro.get("frameTime") is not None:
+            self._frame_time = float(ro["frameTime"])
         alarm = bool(ro.get("touchAlarm", False))
         if alarm and not self._alarm_was_on:
             self.ledger.touch_alarms += 1
@@ -201,8 +209,23 @@ class Instrument:
         """{"readouts": ..., "controls": ...} in one request."""
         return self._call("state", self.s.state)
 
+    def _scan(self) -> tuple[np.ndarray, dict]:
+        """One frame on the simulated clock without semtwin's extra /readouts call (live: ~0.19 s of ~1.75 s).
+
+        Session.acquire reads frameTime before every wait. We reuse the last frameTime the server reported, and the
+        wait's own readouts say whether the frame took longer: then we wait the rest before taking the image.
+        """
+        ft = self._frame_time if self._frame_time is not None else float(self.s.readouts()["frameTime"])
+        waited = min(ft + FRAME_MARGIN_S, 60.0)
+        ro = self.s.wait(waited)["readouts"]
+        need = min(float(ro.get("frameTime", ft)) + FRAME_MARGIN_S, 60.0)
+        if need > waited + 1e-9:
+            ro = self.s.wait(need - waited)["readouts"]
+        return self.s.image(), ro
+
     def acquire(self) -> tuple[np.ndarray, dict]:
-        img, ro = self._call("acquire", self.s.acquire)
+        fast = (getattr(self.s, "clock", None) or {}).get("mode") == "simulated" and hasattr(self.s, "image")
+        img, ro = self._call("acquire", self._scan if fast else self.s.acquire)
         self._absorb(ro)
         dose = float(ro.get("probeCurrent") or 0.0) * float(ro.get("frameTime") or 0.0)
         self.ledger.images += 1
@@ -219,6 +242,8 @@ class Instrument:
             wd_min = self.readouts().get("wdMin")
             if wd_min is not None and values["wd"] < wd_min + self.wd_margin_m:
                 raise TouchAlarmRisk(f"wd={values['wd']:.3e} too close to wdMin={wd_min:.3e}")
+        if not set(values) <= FRAME_TIME_SAFE:
+            self._frame_time = None
         out = self._call("set", self.s.set, **values)
         self.ledger.log("set", **values)
         return out
@@ -226,6 +251,7 @@ class Instrument:
     def act(self, name: str) -> dict:
         if name in self.blocked_actions:
             raise PermissionError(f"action {name!r} is locked in scored runs (blocked by the harness)")
+        self._frame_time = None  # an action may change the scan
         out = self._call("act", self.s.act, name)
         self.ledger.log("act", name=name)
         return out
