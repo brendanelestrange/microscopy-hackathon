@@ -24,7 +24,7 @@ from scipy import ndimage
 
 from microscopy import trace
 from microscopy.instrument import Instrument
-from microscopy.measure import edges, opm
+from microscopy.measure import edges, opm, sharpen
 from microscopy.types import Result
 
 
@@ -257,46 +257,6 @@ def track_frame(img: np.ndarray, pixel: float, w_guess_px: float) -> dict:
             "contrast": fit.top - fit.base, "phi_deg": math.degrees(phi), "pixel": pixel}
 
 
-def _tune(inst: Instrument, control: str, step: float, sigma0: float, W0: float) -> dict:
-    """Probe one control at +-step; blur sigma grows linearly with its error, so fit a parabola to sigma^2."""
-    m = _api()
-    x0 = float(m._controls(inst)[control])
-    pts = {x0: sigma0}
-    for x in (x0 - step, x0 + step):
-        m._set(inst, f"track {control} step", **{control: x})
-        im, r = m._frame(inst, f"track {control} frame")
-        fr = track_frame(im, m._pixel(r), W0 / m._pixel(r))
-        if fr.get("ok"):
-            pts[x] = fr["sigma_px"]
-    best = min(pts, key=pts.get)
-    if len(pts) == 3:
-        z = np.array(sorted(pts))
-        c = np.polyfit(z - x0, np.array([pts[q] ** 2 for q in z]), 2)
-        if c[0] > 0:
-            best = float(np.clip(x0 - c[1] / (2 * c[0]), z[0] - step, z[-1] + step))
-    m._set(inst, f"track {control}", **{control: best})
-    return {"control": control, "start": x0, "set": best, "sigma_px": [round(pts[q], 2) for q in sorted(pts)]}
-
-
-def _sharpen(inst: Instrument, fa: dict, W0: float, tol: float) -> tuple[list[dict], dict]:
-    """Strategy L2 + stig: focus (+-40 um), then stigY (+-0.2) if the track is still blurred.
-
-    Run only when the fitted blur exceeds max(3 px, 2 x tolerance x width): 8 % of W for M1/M2 (4 %), 4 % for M4
-    (2 %); M4 seed 1 failed at -2.2 % with 8.3 px of blur on 120 px. End to end on the fake the failing tracks
-    had 7-11 px of blur; on seed 8 it was all stigY (0.34 left after align: ~10 px at the M1 view), which no focus
-    setting removes.
-    """
-    m = _api()
-    log = []
-    for control, step in (("focus", 40e-6), ("stigY", 0.2)):
-        if not fa.get("ok") or fa["sigma_px"] <= max(3.0, 2 * tol * fa["W_px"]):
-            break
-        log.append(_tune(inst, control, step, fa["sigma_px"], W0))
-        img, ro = m._frame(inst, f"frame A after {control}")
-        fa = track_frame(img, m._pixel(ro), W0 / m._pixel(ro))
-    return log, fa
-
-
 def solve_track(inst: Instrument, level: int) -> Result:
     m = _api()
     g = m.Gates()
@@ -324,7 +284,7 @@ def solve_track(inst: Instrument, level: int) -> Result:
     img, ro = m._upright(inst, img, ro, 4, 600)
     fa = track_frame(img, m._pixel(ro), W0 / m._pixel(ro))
     tol = _tolerance(f"um-asic-m{level}-width")
-    focus, fa = _sharpen(inst, fa, W0, tol)
+    focus, fa = sharpen.sharpen(inst, fa, lambda im, px: track_frame(im, px, W0 / px), tol)
     frames = [fa]
     img, ro = m._frame(inst, "frame B")
     frames.append(track_frame(img, m._pixel(ro), W0 / m._pixel(ro)))

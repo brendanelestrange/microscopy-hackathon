@@ -7,7 +7,8 @@ Implemented (build-order packages 1-5 in strategy/README.md):
     um-lens-diameter      720 rim rays, erf fit with inside slope, circle fit (strategy um-lens-diameter.md)
     um-asic-pad           strip edge fits on 4 sides, line per side           (asic.py, strategy um-asic-pad.md)
     um-asic-m1..m4-width  N-th step of tracks from the left, rim-box fit      (asic.py, strategy um-asic-mN-width.md)
-The other 7 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
+    um-mems-width, -gap   rim-box fit on every interior finger                (comb.py, strategies um-mems-*.md)
+The other 5 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
 placeholder (FALLBACK_VALUE), which scores 0 like no answer.
 
 Every solver ends in the same policy (PLAYBOOK section 9): always return a value; gates only set confidence.
@@ -602,7 +603,18 @@ def _asic(name: str):
     return lambda inst: asic.solve_track(inst, int(name))
 
 
+def _comb(quantity: str):
+    def run(inst):
+        from microscopy.measure import comb
+
+        return comb.solve_comb(inst, quantity)
+
+    return run
+
+
 SOLVERS = {
+    "um-mems-width": _comb("width"),
+    "um-mems-gap": _comb("gap"),
     "um-asic-pad": _asic("pad"),
     "um-asic-m1-width": _asic("1"),
     "um-asic-m2-width": _asic("2"),

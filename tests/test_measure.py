@@ -9,7 +9,7 @@ from scipy import ndimage
 from microscopy import challenges, measure
 from microscopy.harness import truth
 from microscopy.instrument.fake import FakeInstrument
-from microscopy.measure import asic, disc, edges, lattice, opm
+from microscopy.measure import asic, comb, disc, edges, lattice, opm
 
 RNG = np.random.default_rng(0)
 
@@ -73,7 +73,7 @@ def test_disc_radius_with_edge_rim():
 
 
 @pytest.mark.parametrize("cid", ["um-mems-pitch", "um-pic-grating-pitch", "um-lens-period", "um-lens-diameter",
-                                 "um-asic-pad", "um-asic-m4-width"])
+                                 "um-asic-pad", "um-asic-m4-width", "um-mems-width", "um-mems-gap"])
 def test_solve_on_fake_target_within_tolerance(cid):
     inst = FakeInstrument.for_challenge(cid, 1)
     truth.make_aligned(inst)
@@ -85,8 +85,8 @@ def test_solve_on_fake_target_within_tolerance(cid):
 
 
 def test_unbuilt_challenge_returns_no_answer():
-    inst = FakeInstrument.for_challenge("um-mems-width", 1)
-    res = measure.solve(inst, challenges.briefing("um-mems-width"))
+    inst = FakeInstrument.for_challenge("um-pic-grating-duty", 1)
+    res = measure.solve(inst, challenges.briefing("um-pic-grating-duty"))
     assert res.answer == {} and res.confidence == 0.0
 
 
@@ -108,3 +108,21 @@ def test_square_pad_side_from_strip_fits():
     img = ndimage.gaussian_filter(img, 1.5) + RNG.normal(0, 300, img.shape)
     out = asic.pad_frame(img, 1e-7)
     assert out["ok"] and abs(out["side_px"] / side - 1) < 2e-3
+
+
+def test_comb_frame_reads_width_and_narrow_gap():
+    w, g1, g2 = 41.3, 33.7, 72.9  # px: finger, narrow gap, wide gap (alternating, as on the comb)
+    x = np.arange(1024, dtype=float)
+    prof = np.zeros_like(x)
+    pos, k = 40.2, 0
+    while pos + w < 1000:
+        prof += np.clip(x - pos + 0.5, 0, 1) - np.clip(x - pos - w + 0.5, 0, 1)
+        pos += w + (g1 if k % 2 == 0 else g2)
+        k += 1
+    img = np.tile(prof * 30000 + 8000, (768, 1))
+    img = ndimage.gaussian_filter(img, 2.0) + RNG.normal(0, 300, img.shape)
+    out = comb.comb_frame(img, 1e-7, "gap")
+    assert out["ok"]
+    assert abs(out["width_px"] / w - 1) < 5e-3
+    assert abs(out["gap_px"] / g1 - 1) < 5e-3
+    assert abs(out["gap_wide_px"] / g2 - 1) < 5e-3

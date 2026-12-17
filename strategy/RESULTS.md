@@ -57,12 +57,27 @@ checks the lattice peak first and, if weak, focuses on edge strength at a 60 um 
   horizontal, and the pad has a faint buried metal ring. The solvers handle both orientations and measure the
   outermost edge, but the strategies' live identity checks (rim survey, T0/T3) still need sandbox time.
 
-## All 9 built challenges
+## Package 6: MEMS finger width and narrow gap
+
+| challenge | main, on target | this branch, on target | main, full pipeline | this branch, full pipeline |
+|---|---|---|---|---|
+| um-mems-width | 603 | **875** | 188 | **695** |
+| um-mems-gap | 843 | **880** | 333 | **703** |
+| **total / 2000** | **1446** | **1755** | **520** | **1399** |
+
+- Same comb find + centre + period as um-mems-pitch, zoom to ~4 periods, rim-box fit (edges.fit_box) on every
+  interior finger. width = median finger width; gap = min of the even/odd gap medians (min(g_a, g_b)).
+- Pass rate 100 % end to end (main: 50 %). Worst seeds: gap s8 +2.4 % (tolerance 3 %), width s2 -1.2 % (2 %).
+- Fake artifact, not tuned to: the comb layer pixel is ~3.5 output pixels, so bilinear upsampling makes each
+  edge a 3-7 px linear ramp depending on its grid phase; fitted widths alternate by ~3 % between finger types.
+  The width-spread gate (G7) flags it on 3 seeds and lowers confidence; the answer is still the median.
+
+## All 11 built challenges
 
 | | main | this branch |
 |---|---|---|
-| on target / 9000 | 4360 | **7926** |
-| full pipeline / 9000 | 3180 | **6347** |
+| on target / 11000 | 5806 | **9681** |
+| full pipeline / 11000 | 3700 | **7746** |
 
-Not built yet: the other 7 challenges (strategies in `strategy/challenges/`). `measure.solve` returns no answer for
+Not built yet: the other 5 challenges (strategies in `strategy/challenges/`). `measure.solve` returns no answer for
 them and the orchestrator submits its placeholder.
