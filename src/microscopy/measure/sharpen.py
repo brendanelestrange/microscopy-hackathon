@@ -50,7 +50,7 @@ def tune(inst: Instrument, control: str, step: float, cost0: float, frame_fn: Fr
 
 
 def sharpen(inst: Instrument, fa: dict, frame_fn: FrameFn, tol: float) -> tuple[list[dict], dict]:
-    """Focus (+-40 um), then stigY (+-0.2), each only while the fitted blur exceeds max(3 px, 2 x tol x W).
+    """Focus (+-40 um), stigY then stigX (+-0.2), each only while the fitted blur exceeds max(3 px, 2 x tol x W).
 
     The bar ties blur to the error budget: a box fit with edge rims stays within ~0.5 px while blur is at most the
     rim width and drifts ~1.5 % at twice it (tests/test_measure.py). On the fake, main's align leaves focus up to
@@ -58,7 +58,10 @@ def sharpen(inst: Instrument, fa: dict, frame_fn: FrameFn, tol: float) -> tuple[
     """
     m = _api()
     log = []
-    for control, step in (("focus", 40e-6), ("stigY", 0.2)):
+    # stigX: the two axes focus apart by 2 K_stig sx; the sum of both axes' sigma^2 (and each axis alone, at fixed
+    # focus) is a parabola in sx. Fake pillar seed 4 came out of align with stigX 0.31: ~14 px of blur at 8.5 nm/px.
+    # stigX goes last: tried before stigY, it moved the wrong way on ASIC M1 seed 8 (all stigY blur, saturated fit).
+    for control, step in (("focus", 40e-6), ("stigY", 0.2), ("stigX", 0.2)):
         if not fa.get("ok") or fa["sigma_px"] <= max(3.0, 2 * tol * fa["W_px"]):
             break
         log.append(tune(inst, control, step, _cost(fa), frame_fn))

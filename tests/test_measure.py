@@ -9,7 +9,7 @@ from scipy import ndimage
 from microscopy import challenges, measure
 from microscopy.harness import truth
 from microscopy.instrument.fake import FakeInstrument
-from microscopy.measure import asic, comb, disc, duty, edges, lattice, opm
+from microscopy.measure import asic, bands, comb, disc, duty, edges, lattice, opm, spiral
 
 RNG = np.random.default_rng(0)
 
@@ -74,7 +74,8 @@ def test_disc_radius_with_edge_rim():
 
 @pytest.mark.parametrize("cid", ["um-mems-pitch", "um-pic-grating-pitch", "um-lens-period", "um-lens-diameter",
                                  "um-asic-pad", "um-asic-m4-width", "um-mems-width", "um-mems-gap",
-                                 "um-pic-grating-duty"])
+                                 "um-pic-grating-duty", "um-pic-spiral-pitch", "um-lens-pillar-diameter",
+                                 "um-pic-cladding"])
 def test_solve_on_fake_target_within_tolerance(cid):
     inst = FakeInstrument.for_challenge(cid, 1)
     truth.make_aligned(inst)
@@ -85,10 +86,19 @@ def test_solve_on_fake_target_within_tolerance(cid):
     assert abs(res.answer["value"] / want - 1) < tol
 
 
-def test_unbuilt_challenge_returns_no_answer():
-    inst = FakeInstrument.for_challenge("um-pic-spiral-pitch", 1)
-    res = measure.solve(inst, challenges.briefing("um-pic-spiral-pitch"))
-    assert res.answer == {} and res.confidence == 0.0
+def test_every_challenge_has_a_solver():
+    ids = set(challenges.challenge_ids())
+    assert len(ids) == 16 and ids == set(measure.SOLVERS)
+
+
+def test_tilt_height_on_fake_target_within_tolerance():
+    # seed 2: on seeds 1, 8 and 9 the fake draws every sidewall band's far end under the next finger (no answer)
+    cid = "um-tilt-height"
+    inst = FakeInstrument.for_challenge(cid, 2)
+    truth.make_aligned(inst)
+    assert truth.go_to_target(inst, cid)
+    res = measure.solve(inst, challenges.briefing(cid))
+    assert abs(res.answer["value"] / truth.target(inst, cid)["value"] - 1) < 0.03
 
 
 def test_fit_box_recovers_width_through_blur_and_inside_rims():
@@ -137,3 +147,33 @@ def test_harmonic_cost_is_affine_in_sigma_squared():
     slope = 2 * np.pi**2 / P**2  # d cost / d sigma^2 for a Gaussian blur
     for s in (5, 8, 11):
         assert abs((costs[s] - costs[2]) / (s**2 - 4) / slope - 1) < 0.05
+
+
+def test_fit_halfrim_step_edge_through_blur():
+    s = np.arange(0, 40, 0.25)
+    for sig in (1.0, 3.0):
+        v = edges.halfrim_step_model(s, 100.0, 300.0, 17.3, sig, 0.5, 3.0) + RNG.normal(0, 1.0, s.size)
+        e, _, _, ok = edges.fit_halfrim_step(s, v, 16.0)
+        assert ok and abs(e - 17.3) < 0.15
+
+
+def test_cladding_frame_ratio_of_two_bands():
+    x = np.arange(1024, dtype=float)
+    box = lambda a, b: np.clip(x - a + 0.5, 0, 1) - np.clip(x - b + 0.5, 0, 1)
+    prof = 0.6 * box(150.2, 520.7) + box(640.4, 761.9)  # oxide 370.5 px (dimmer), nitride 121.5 px
+    img = ndimage.gaussian_filter(np.tile(prof * 30000 + 8000, (768, 1)), 2.0) + RNG.normal(0, 300, (768, 1024))
+    out = bands.cladding_frame(img, 1e-8)
+    assert out["ok"] and abs(out["ratio"] / (370.5 / 121.5) - 1) < 0.005
+
+
+def test_spiral_frame_pitch_and_centre():
+    yy, xx = np.mgrid[0:768, 0:1024].astype(float)
+    cx, cy, p = 530.3, 371.7, 23.4
+    r, th = np.hypot(xx - cx, yy - cy), np.arctan2(yy - cy, xx - cx)
+    s = (r - p * th / (2 * np.pi)) % p
+    img = 0.5 * (np.abs(s - p / 2) < p / 5)
+    img = np.maximum(img, 0.8 * ((np.abs(yy - cy) < 40) & (np.abs(xx - cx) < 400)))
+    img = ndimage.gaussian_filter(img * 30000 + 8000, 1.5) + RNG.normal(0, 300, img.shape)
+    out = spiral.spiral_frame(img, 1e-7, 0.7 * p, 1.4 * p)
+    assert out["ok"] and abs(out["P_px"] / p - 1) < 2e-3
+    assert abs(out["centre_px"][0] - cx) < 2 and abs(out["centre_px"][1] - cy) < 2

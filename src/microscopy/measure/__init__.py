@@ -9,7 +9,11 @@ Implemented (build-order packages 1-5 in strategy/README.md):
     um-asic-m1..m4-width  N-th step of tracks from the left, rim-box fit      (asic.py, strategy um-asic-mN-width.md)
     um-mems-width, -gap   rim-box fit on every interior finger                (comb.py, strategies um-mems-*.md)
     um-pic-grating-duty   rim-box fit per tooth at ~11 periods, w / p         (duty.py, strategy um-pic-grating-duty.md)
-The other 4 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
+    um-pic-spiral-pitch   rays from a phase-fitted centre, median period      (spiral.py)
+    um-lens-pillar-diameter  lattice fold into one cell, half-rim radial edge (pillar.py)
+    um-tilt-height        sidewall band at the start tilt, h = band / sin t   (bands.py)
+    um-pic-cladding       two rim-box bands, oxide / nitride                  (bands.py)
+All 16 challenges have a solver. A solver that finds nothing returns no answer; the orchestrator then submits its
 placeholder (FALLBACK_VALUE), which scores 0 like no answer.
 
 Every solver ends in the same policy (PLAYBOOK section 9): always return a value; gates only set confidence.
@@ -489,12 +493,9 @@ def solve_grating_pitch(inst: Instrument) -> Result:
 
 # ---- um-lens-period ------------------------------------------------------------------------------------------------
 
-def solve_lens_period(inst: Instrument) -> Result:
-    g = Gates()
-    hfw = 15e-6
-    pix = hfw / 1024
-    min_px, max_px = max(0.135e-6 / pix, 5.0), 1.4e-6 / pix  # plausibility band 0.135-1.4 um
-    _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
+def lattice_focus(inst: Instrument, min_px: float, max_px: float) -> dict:
+    """Focus on a lattice at the current 15 um view: coarse focus if the lattice is weak, then the ladder."""
+    hfw = 0.127 / float(_controls(inst)["mag"])
     img, _ = _frame(inst, "lattice check frame")
     first = _peak_power(img, min_px, max_px)
     cf = None
@@ -509,6 +510,16 @@ def solve_lens_period(inst: Instrument) -> Result:
         first = None
     foc = focus_ladder(inst, min_px, max_px, strong_snr=strong, first=first)
     foc["coarse"] = cf
+    return foc
+
+
+def solve_lens_period(inst: Instrument) -> Result:
+    g = Gates()
+    hfw = 15e-6
+    pix = hfw / 1024
+    min_px, max_px = max(0.135e-6 / pix, 5.0), 1.4e-6 / pix  # plausibility band 0.135-1.4 um
+    _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
+    foc = lattice_focus(inst, min_px, max_px)
     _set(inst, "measurement dwell", dwell=1e-6)
     frames, lats = [], []
     for name in ("frame A", "frame B"):
@@ -619,7 +630,32 @@ def _duty(inst):
     return duty.solve_duty(inst)
 
 
+def _bands(name: str):
+    def run(inst):
+        from microscopy.measure import bands
+
+        return bands.solve_cladding(inst) if name == "cladding" else bands.solve_tilt_height(inst)
+
+    return run
+
+
+def _pillar(inst):
+    from microscopy.measure import pillar
+
+    return pillar.solve_pillar(inst)
+
+
+def _spiral(inst):
+    from microscopy.measure import spiral
+
+    return spiral.solve_spiral(inst)
+
+
 SOLVERS = {
+    "um-pic-spiral-pitch": _spiral,
+    "um-lens-pillar-diameter": _pillar,
+    "um-pic-cladding": _bands("cladding"),
+    "um-tilt-height": _bands("tilt"),
     "um-pic-grating-duty": _duty,
     "um-mems-width": _comb("width"),
     "um-mems-gap": _comb("gap"),

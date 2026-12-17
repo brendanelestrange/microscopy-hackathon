@@ -120,3 +120,32 @@ def fit_step(s: np.ndarray, v: np.ndarray, e0: float) -> tuple[float, float, flo
     B, L, e, sig = r.x[:4]
     rms = float(np.sqrt(np.mean(r.fun ** 2)))
     return float(e), float(sig), rms, bool(r.success and L > B)
+
+
+def halfrim_step_model(s, B, L, e, sig, a, w):
+    """One edge of box_model: level L for s < e, B outside, a rim of relative height a and width w ending at e."""
+    return B + (L - B) * (_phi((e - s) / max(sig, 1e-3)) + a * _half_rim(e - s, w, sig))
+
+
+def fit_halfrim_step(s: np.ndarray, v: np.ndarray, e0: float) -> tuple[float, float, float, bool]:
+    """Outer edge of a bright region whose rim ends at the edge (as fit_box, one side): (edge, sigma, rms, ok)."""
+    s = np.asarray(s, np.float64)
+    v = np.asarray(v, np.float64)
+    L0 = float(np.median(v[s < e0 - 4])) if (s < e0 - 4).any() else float(v.max())
+    B0 = float(np.median(v[s > e0 + 4])) if (s > e0 + 4).any() else float(v.min())
+    lo = [-np.inf, -np.inf, e0 - 6, 0.2, 0.0, 1.0]
+    hi = [np.inf, np.inf, e0 + 6, 8.0, 5.0, 8.0]
+    best = None
+    for w0 in (1.5, 4.0):  # rim narrower or wider than the blur: two starts, keep the lower cost
+        try:
+            r = optimize.least_squares(lambda q: halfrim_step_model(s, *q) - v, [B0, L0, e0, 1.5, 0.2, w0],
+                                       bounds=(lo, hi), x_scale="jac", max_nfev=2000)
+        except ValueError:
+            continue
+        if best is None or r.cost < best.cost:
+            best = r
+    if best is None:
+        return e0, math.nan, math.inf, False
+    B, L, e, sig = best.x[:4]
+    rms = float(np.sqrt(np.mean(best.fun ** 2)))
+    return float(e), float(sig), rms, bool(best.status > 0 and L > B)

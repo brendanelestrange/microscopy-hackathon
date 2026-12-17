@@ -87,12 +87,34 @@ checks the lattice peak first and, if weak, focuses on edge strength at a 60 um 
 - Polarity is assumed (bright = raised). A swap reports 1 - d; the strategy's taper-side polarity frame is not
   built, so the gate "polarity assumed" always fails and confidence stays below proven.
 
-## All 12 built challenges
+## Packages 8-11: spiral pitch, pillar diameter, tilt height, cladding
+
+| challenge | main, on target | this branch, on target | main, full pipeline | this branch, full pipeline |
+|---|---|---|---|---|
+| um-pic-spiral-pitch | 0 | **969** | 0 | **773** |
+| um-lens-pillar-diameter | 598 | **882** | 0 | **634** |
+| um-tilt-height | 0 | **821** (5/8 seeds answered) | 0 | **402** |
+| um-pic-cladding | 0 | **918** | 0 | **722** |
+
+- Spiral (spiral.py): heater = largest bright bar (a dust disc beat a plain brightness rule on seed 7); rays every
+  2.5 deg past the heater; centre and handedness from the phase winding of the rays (grid search); pitch = median
+  Fourier period of the rays from that centre. All 8 seeds within 0.04 %.
+- Pillar (pillar.py): lattice + focus as lens-period, focus/stigY/stigX tuned at 15 um on the lattice harmonic
+  amplitude, zoom to ~70 px per period, every pixel folded into one unit cell, radial profile, half-rim step fit
+  (edges.fit_halfrim_step). All 8 seeds within 1.05 % end to end.
+- Tilt height (bands.py): tilt to the start tilt 0.5024 rad, find sidewall bands that start at a finger with
+  background on its left and end against background, h = median band / sin t. On seeds 1, 8, 9 the fake draws
+  every band's far end under the next finger: no answer (the fallback scores 0). The strategy's tilt series is not
+  built: the fake's band does not change with tilt.
+- Cladding (bands.py): two bands, the brighter is the nitride, rim-box fit on each, ratio. All 8 within 1 %.
+- Shared tuning (sharpen.py) now also tunes stigX, last: pillar seed 4 came out of align with stigX 0.31.
+  Tried before stigY it moved the wrong way on ASIC M1 seed 8; in this order every earlier score is unchanged.
+
+## All 16 challenges
 
 | | main | this branch |
 |---|---|---|
-| on target / 12000 | 6413 | **10634** |
-| full pipeline / 12000 | 4197 | **8475** |
+| on target / 16000 | 7011 | **14223** |
+| full pipeline / 16000 | 4197 | **11001** |
 
-Not built yet: the other 4 challenges (strategies in `strategy/challenges/`). `measure.solve` returns no answer for
-them and the orchestrator submits its placeholder.
+Fake microscope, dev seeds 1-4, 6-9. Nothing here has run on the live sandbox.
