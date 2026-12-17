@@ -103,3 +103,20 @@ All four agree with the "wrong" labels above. They are calibration targets for t
   border in it is not fooled by the border); full suite 312 passed, ruff clean. The fake M4 case is removed from
   `test_solve_on_fake_target_within_tolerance` because the fake draws one wide track per level, not periodic
   H/V bands (comment in the test says so). Sandbox runs: next entry.
+
+### 3. Sandbox iteration 1 (M1, asic seed 3) and estimator fixes
+- **Run.** `orchestrator --challenge um-asic-m1-width --seed 3` (sandbox dry run). Window bands found
+  (H,V,H,V, band 49 um), scan turned to pi/2, tracks upright and clear at probe and sites (trace frames 13-24).
+  **Result wrong: 20 nm** (gates correctly failed: spread, sampling, pitch vs probe).
+- **Cause.** `tracks.orientation` used gradient energy; at dwell 5e-7 pixel noise and row streaks outweighed the
+  stripes, so upright tracks were called H and the frame was transposed.
+- **Fixes.**
+  - The solver passes `orient="V"` (it turned the scan, so it knows); `orientation()` now uses stripe contrast of
+    row-block column means vs 3-row-median row means, minus the noise floor (same idea as `window_bands`).
+  - Pitch from the FFT of the aligned profile, with a sub-harmonic check (the fresh M4 live frame's strongest line
+    is the 5th harmonic: rims). Steps of one sign closer than 0.2 P: keep the stronger (noise doublets).
+  - Smoothing chosen per frame among 0.8 / 1.5 / 3 px by **period tiling** (median W + median G closest to the FFT
+    pitch, then lowest spread): sharp rimmed live frames pick 0.8 (3 px would read the rim as the track: 8 px),
+    noisy sandbox site frames pick 3.
+- **Checked offline** on the run's saved frames (8-bit, 512 px): probe 208 nm / P 459 nm (64 tracks), site frames
+  189, 195, 204 nm, all W+G = P. Live tests unchanged (M4 fresh 974 nm, P 2061 nm).
