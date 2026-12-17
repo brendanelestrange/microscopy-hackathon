@@ -9,7 +9,7 @@ from scipy import ndimage
 from microscopy import challenges, measure
 from microscopy.harness import truth
 from microscopy.instrument.fake import FakeInstrument
-from microscopy.measure import asic, comb, disc, edges, lattice, opm
+from microscopy.measure import asic, comb, disc, duty, edges, lattice, opm
 
 RNG = np.random.default_rng(0)
 
@@ -73,7 +73,8 @@ def test_disc_radius_with_edge_rim():
 
 
 @pytest.mark.parametrize("cid", ["um-mems-pitch", "um-pic-grating-pitch", "um-lens-period", "um-lens-diameter",
-                                 "um-asic-pad", "um-asic-m4-width", "um-mems-width", "um-mems-gap"])
+                                 "um-asic-pad", "um-asic-m4-width", "um-mems-width", "um-mems-gap",
+                                 "um-pic-grating-duty"])
 def test_solve_on_fake_target_within_tolerance(cid):
     inst = FakeInstrument.for_challenge(cid, 1)
     truth.make_aligned(inst)
@@ -85,8 +86,8 @@ def test_solve_on_fake_target_within_tolerance(cid):
 
 
 def test_unbuilt_challenge_returns_no_answer():
-    inst = FakeInstrument.for_challenge("um-pic-grating-duty", 1)
-    res = measure.solve(inst, challenges.briefing("um-pic-grating-duty"))
+    inst = FakeInstrument.for_challenge("um-pic-spiral-pitch", 1)
+    res = measure.solve(inst, challenges.briefing("um-pic-spiral-pitch"))
     assert res.answer == {} and res.confidence == 0.0
 
 
@@ -126,3 +127,13 @@ def test_comb_frame_reads_width_and_narrow_gap():
     assert abs(out["width_px"] / w - 1) < 5e-3
     assert abs(out["gap_px"] / g1 - 1) < 5e-3
     assert abs(out["gap_wide_px"] / g2 - 1) < 5e-3
+
+
+def test_harmonic_cost_is_affine_in_sigma_squared():
+    P, d = 44.3, 0.43
+    x = np.arange(1024, dtype=float)
+    sq = (((x / P) % 1) < d).astype(float) * 30000 + 8000
+    costs = {s: duty.harmonic_cost(np.tile(ndimage.gaussian_filter1d(sq, s), (8, 1)), 1.0, P) for s in (2, 5, 8, 11)}
+    slope = 2 * np.pi**2 / P**2  # d cost / d sigma^2 for a Gaussian blur
+    for s in (5, 8, 11):
+        assert abs((costs[s] - costs[2]) / (s**2 - 4) / slope - 1) < 0.05

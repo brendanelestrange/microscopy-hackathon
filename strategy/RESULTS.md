@@ -72,12 +72,27 @@ checks the lattice peak first and, if weak, focuses on edge strength at a 60 um 
   edge a 3-7 px linear ramp depending on its grid phase; fitted widths alternate by ~3 % between finger types.
   The width-spread gate (G7) flags it on 3 seeds and lowers confidence; the answer is still the median.
 
-## All 11 built challenges
+## Package 7: PIC grating duty cycle
+
+| challenge | main, on target | this branch, on target | main, full pipeline | this branch, full pipeline |
+|---|---|---|---|---|
+| um-pic-grating-duty | 607 | **953** | 497 | **729** |
+
+- Focus and period P0 at 15 um as for grating-pitch; then focus + stigY tuned at 15 um on -ln |fundamental|
+  (affine in sigma^2: strategy component B); zoom to 11 P0; rim-box fit per tooth (comb.comb_frame);
+  duty = median width / median centre spacing of the same teeth. Worst seed 0.35 %, all 8 pass end to end.
+- Why the harmonic metric: end to end, align leaves stigY up to 0.32 off. The box fit's sigma saturates once blur
+  reaches ~1/4 of a tooth and read flat across the probes (6.04 / 6.13 / 6.18 px), so the parabola went nowhere
+  and 3 of 8 seeds failed (+5 to +9 %). With the harmonic metric stigY lands within 0.001 of truth.
+- Polarity is assumed (bright = raised). A swap reports 1 - d; the strategy's taper-side polarity frame is not
+  built, so the gate "polarity assumed" always fails and confidence stays below proven.
+
+## All 12 built challenges
 
 | | main | this branch |
 |---|---|---|
-| on target / 11000 | 5806 | **9681** |
-| full pipeline / 11000 | 3700 | **7746** |
+| on target / 12000 | 6413 | **10634** |
+| full pipeline / 12000 | 4197 | **8475** |
 
-Not built yet: the other 5 challenges (strategies in `strategy/challenges/`). `measure.solve` returns no answer for
+Not built yet: the other 4 challenges (strategies in `strategy/challenges/`). `measure.solve` returns no answer for
 them and the orchestrator submits its placeholder.

@@ -13,7 +13,13 @@ import numpy as np
 
 from microscopy.instrument import Instrument
 
-FrameFn = Callable[[np.ndarray, float], dict]  # (image, pixel) -> {"ok", "sigma_px", "W_px", ...}
+FrameFn = Callable[[np.ndarray, float], dict]  # (image, pixel) -> {"ok", "sigma_px", "W_px", optional "cost"}
+
+
+def _cost(fr: dict) -> float:
+    """Quantity that is a parabola in each control, lower = sharper: the frame's own "cost" if it gives one (e.g.
+    -ln of a grating harmonic's amplitude, which is affine in sigma^2), else the fitted sigma^2."""
+    return float(fr["cost"]) if "cost" in fr else float(fr["sigma_px"]) ** 2
 
 
 def _api():
@@ -22,25 +28,25 @@ def _api():
     return m
 
 
-def tune(inst: Instrument, control: str, step: float, sigma0: float, frame_fn: FrameFn) -> dict:
-    """Probe one control at +-step; fit a parabola to sigma^2 and set its vertex (within +-2 steps)."""
+def tune(inst: Instrument, control: str, step: float, cost0: float, frame_fn: FrameFn) -> dict:
+    """Probe one control at +-step; fit a parabola to the cost and set its vertex (within +-2 steps)."""
     m = _api()
     x0 = float(m._controls(inst)[control])
-    pts = {x0: sigma0}
+    pts = {x0: cost0}
     for x in (x0 - step, x0 + step):
         m._set(inst, f"{control} step", **{control: x})
         im, r = m._frame(inst, f"{control} frame")
         fr = frame_fn(im, m._pixel(r))
         if fr.get("ok"):
-            pts[x] = fr["sigma_px"]
+            pts[x] = _cost(fr)
     best = min(pts, key=pts.get)
     if len(pts) == 3:
         z = np.array(sorted(pts))
-        c = np.polyfit(z - x0, np.array([pts[q] ** 2 for q in z]), 2)
+        c = np.polyfit(z - x0, np.array([pts[q] for q in z]), 2)
         if c[0] > 0:
             best = float(np.clip(x0 - c[1] / (2 * c[0]), z[0] - step, z[-1] + step))
     m._set(inst, control, **{control: best})
-    return {"control": control, "start": x0, "set": best, "sigma_px": [round(pts[q], 2) for q in sorted(pts)]}
+    return {"control": control, "start": x0, "set": best, "cost": [round(pts[q], 3) for q in sorted(pts)]}
 
 
 def sharpen(inst: Instrument, fa: dict, frame_fn: FrameFn, tol: float) -> tuple[list[dict], dict]:
@@ -55,7 +61,7 @@ def sharpen(inst: Instrument, fa: dict, frame_fn: FrameFn, tol: float) -> tuple[
     for control, step in (("focus", 40e-6), ("stigY", 0.2)):
         if not fa.get("ok") or fa["sigma_px"] <= max(3.0, 2 * tol * fa["W_px"]):
             break
-        log.append(tune(inst, control, step, fa["sigma_px"], frame_fn))
+        log.append(tune(inst, control, step, _cost(fa), frame_fn))
         img, ro = m._frame(inst, f"frame after {control}")
         fa = frame_fn(img, m._pixel(ro))
     return log, fa

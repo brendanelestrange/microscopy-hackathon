@@ -8,7 +8,8 @@ Implemented (build-order packages 1-5 in strategy/README.md):
     um-asic-pad           strip edge fits on 4 sides, line per side           (asic.py, strategy um-asic-pad.md)
     um-asic-m1..m4-width  N-th step of tracks from the left, rim-box fit      (asic.py, strategy um-asic-mN-width.md)
     um-mems-width, -gap   rim-box fit on every interior finger                (comb.py, strategies um-mems-*.md)
-The other 5 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
+    um-pic-grating-duty   rim-box fit per tooth at ~11 periods, w / p         (duty.py, strategy um-pic-grating-duty.md)
+The other 4 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
 placeholder (FALLBACK_VALUE), which scores 0 like no answer.
 
 Every solver ends in the same policy (PLAYBOOK section 9): always return a value; gates only set confidence.
@@ -612,7 +613,14 @@ def _comb(quantity: str):
     return run
 
 
+def _duty(inst):
+    from microscopy.measure import duty
+
+    return duty.solve_duty(inst)
+
+
 SOLVERS = {
+    "um-pic-grating-duty": _duty,
     "um-mems-width": _comb("width"),
     "um-mems-gap": _comb("gap"),
     "um-asic-pad": _asic("pad"),

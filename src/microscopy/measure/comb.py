@@ -74,7 +74,8 @@ def comb_frame(img: np.ndarray, pixel: float, quantity: str) -> dict:
     out = {"ok": True, "width_px": W, "gap_px": gap, "gap_wide_px": max(g_even, g_odd),
            "width_spread": float(np.std(widths) / W), "n_fingers": len(good), "sigma_px":
            float(np.median([q.sigma for q in good])), "phi_deg": math.degrees(phi), "pixel": pixel,
-           "gap_spread": float(np.std(even if g_even <= g_odd else odd) / gap) if gap > 0 else math.inf}
+           "gap_spread": float(np.std(even if g_even <= g_odd else odd) / gap) if gap > 0 else math.inf,
+           "centres_px": [(q.e1 + q.e2) / 2 * cos if q is not None else math.nan for q in fits]}
     out["W_px"] = W if quantity == "width" else gap  # the size the blur bar is set against
     return out
 
