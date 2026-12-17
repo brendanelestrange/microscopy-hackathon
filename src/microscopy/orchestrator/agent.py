@@ -78,6 +78,10 @@ TOOLS: list[dict] = [
      "input_schema": _schema({})},
     {"name": "autofocus", "description": "Focus sweep at the current view; returns the sharpness score.",
      "input_schema": _schema({})},
+    {"name": "refocus", "description": "Focus and remove astigmatism for the current view: a wide stigY sweep at a "
+     "30 um view (read as two line foci), then focus and a fine stig check here. Use when a frame under 30 um "
+     "looks smeared or measure_feature reports good=false. About 60 frames. Returns focus, stigX, stigY.",
+     "input_schema": _schema({})},
     {"name": "find_candidates", "description": "Scan a frame and return up to k likely target positions "
      "(pixel and the stage x, y that would centre each, with a score). Needs scan rotation 0.",
      "input_schema": _schema({"k": {"type": "integer", "minimum": 1, "maximum": 10}}, ["k"])},
@@ -85,7 +89,9 @@ TOOLS: list[dict] = [
      "(search the stage and centre the target), 'measure' (zoom and measure). Returns answer, confidence, why.",
      "input_schema": _schema({"name": {"type": "string", "enum": ["align", "locate", "measure"]}}, ["name"])},
     {"name": "measure_feature", "description": "Scan a frame at the current view and measure the task's quantity "
-     "in it. Returns value (SI or ratio), number of samples and their relative spread.", "input_schema": _schema({})},
+     "in it with the challenge's own method (pad, lens, pillars, grating duty, M1-M4 tracks) or generic edges "
+     "otherwise. Returns value (SI or ratio), number of samples, their relative spread, and details.why / "
+     "details.good. Quick re-check after run_stage('measure'): same view, one frame.", "input_schema": _schema({})},
     {"name": "ask_human", "description": "Ask the operator a short question (costs wall-clock time). Use rarely.",
      "input_schema": _schema({"question": {"type": "string"}}, ["question"])},
     {"name": "propose_submit", "description": "Final answer. value: null to use the last tool measurement, or a "
@@ -151,6 +157,11 @@ class Tools:
 
     def t_autofocus(self) -> str:
         return json.dumps({"sharpness": align.autofocus(self.inst)})
+
+    def t_refocus(self) -> str:
+        measure.refocus(self.inst)
+        c = self.inst.controls()
+        return json.dumps({k: c.get(k) for k in ("focus", "stigX", "stigY", "mag")}, default=str)
 
     def t_find_candidates(self, k: int = 5) -> str:
         img, ro = self.inst.acquire()
