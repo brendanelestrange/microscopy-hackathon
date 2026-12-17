@@ -43,7 +43,10 @@ def test_tool_results_go_back_in_one_user_message_with_matching_ids():
     assert any(b["type"] == "image" for b in img)
 
 
-def test_claude_cannot_invent_the_number():
+def test_claude_cannot_invent_the_number(monkeypatch):
+    from microscopy import measure
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
     turns = [("measure_feature", {}), ("propose_submit", {"value": 123.0, "confidence": 0.99, "why": "guess"})]
     res, llm, _, _ = go(turns)
     last_results = llm.requests[2]["messages"][-1]["content"]
@@ -56,6 +59,7 @@ def test_fallback_reuses_last_tool_measurement(monkeypatch):
 
     calls = []
     monkeypatch.setattr(measure, "solve", lambda *a: calls.append(1))
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
     res, *_ = go([("measure_feature", {}), ("refusal", None)])
     assert res.debug["fallback"] and "last tool measurement" in res.why
     assert calls == [] and res.debug["would_submit"]
@@ -116,3 +120,46 @@ def test_real_claude_runs_on_fake():
     inst = FakeInstrument.for_challenge(CID, seed=1)
     res = run_agent(inst, challenges.briefing(CID))
     assert res.debug["would_submit"] and res.debug["turns"] >= 1
+
+
+def _fake_measurement(good: bool):
+    from microscopy.measure.generic import Measurement
+
+    return Measurement(value=4.13e-7, value_px=3.0, n_samples=12, spread=1.6, method="otsu-runs",
+                       details={"good": good})
+
+
+def test_good_false_measurement_is_never_submitted(monkeypatch):
+    """Live um-asic-pad: a good=false streak width (4.13e-7 m) was submitted through fallback 1."""
+    from microscopy import measure
+    from microscopy.types import Result
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(False))
+    monkeypatch.setattr(measure, "solve", lambda *a: Result({"value": 6.0e-5}, 0.5, "solver"))
+    turns = [("measure_feature", {}), ("propose_submit", {"value": None, "confidence": 0.5, "why": "x"}),
+             ("refusal", None)]
+    res, llm, _, _ = go(turns)
+    first = llm.requests[1]["messages"][-1]["content"][0]["content"]
+    assert '"accepted": false' in first
+    rejected = llm.requests[2]["messages"][-1]["content"][0]
+    assert rejected["is_error"] and "no accepted measurement" in rejected["content"]
+    assert res.answer["value"] == 6.0e-5 and "scripted measure" in res.why
+
+
+def test_good_true_measurement_is_accepted(monkeypatch):
+    from microscopy import measure
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
+    res, *_ = go([("measure_feature", {}), ("propose_submit", {"value": None, "confidence": 0.7, "why": "x"})])
+    assert res.answer["value"] == 4.13e-7 and not res.debug["fallback"]
+
+
+def test_budget_warning_before_turns_run_out(monkeypatch):
+    from microscopy import config
+
+    monkeypatch.setattr(config, "LLM_MAX_TURNS", 8)
+    res, llm, events, _ = go([("get_state", {})] * 8)
+    assert any(e["action"] == "budget_warning" for e in events)
+    texts = [b.get("text", "") for r in llm.requests for b in (r["messages"][-1]["content"]
+             if isinstance(r["messages"][-1]["content"], list) else [])]
+    assert any("Budget nearly spent" in t for t in texts)
