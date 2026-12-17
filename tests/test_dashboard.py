@@ -312,6 +312,22 @@ def test_history_row_carries_the_test_batch(tmp_path):
     assert data.history(tmp_path)[0]["batch"] == "b7"
 
 
+def test_runs_are_listed_before_newer_benchmark_cases(tmp_path):
+    import os
+    run = _write_trace(tmp_path / "20261217-100000-um-lens-diameter", [_ev(0, "align", "probe")])
+    case = _write_trace(tmp_path / "harness-x" / "um-asic-pad-s1-fake" / "measure", [_ev(0, "measure", "result")])
+    os.utime(run, (1, 1))  # the harness case is newer, yet the page must open on the experiment
+    found = data.list_traces(tmp_path)
+    assert found.index(run) < found.index(case)
+    assert found[-1] == data.EXAMPLE
+
+
+def test_pct_text_is_blank_when_unknown():
+    assert data.pct_text(None) == "" and data.pct_text(float("nan")) == ""
+    assert data.pct_text(1.194) == "+1.19" and data.pct_text(-0.3) == "-0.30"
+    assert data.pct_text(3.531, signed=False) == "3.53"
+
+
 # ---- visual system ---------------------------------------------------------------------------------------
 LIGHT_BG, DARK_BG = "#ffffff", "#171614"  # Streamlit's light and dark backgrounds
 

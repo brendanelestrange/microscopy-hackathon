@@ -321,7 +321,7 @@ def confidence_chart(events: list[dict]) -> None:
     mods = [m for m in data.STEP_STYLE if m in set(df["module"])]
     steps = [data.STAGE_INFO[m][0] for m in mods]
     lines = alt.Chart(df).mark_line(point=alt.OverlayMarkDef(size=70, filled=True), interpolate="step-after").encode(
-        x=alt.X("t:Q", title="time since start [s]"),
+        x=alt.X("t:Q", title="time since start [s]", scale=alt.Scale(domainMin=0)),  # from 0: one point reads right
         y=alt.Y("confidence:Q", title="confidence", scale=alt.Scale(domain=[0, 1])),
         color=alt.Color("step:N", title="step", sort=steps,
                         scale=alt.Scale(domain=steps, range=[data.STEP_STYLE[m][0] for m in mods])),
@@ -471,12 +471,12 @@ def sample_tests(rows: list[dict]) -> None:
                 "the mean error, **±2σ** the spread of the errors, both in % of the true value.")
     tdf = pd.DataFrame([{
         "challenge": t["challenge"], "verdict": t["verdict"], "within tolerance": t["passed"],
-        "bias %": t["bias_pct"], "±2σ %": t["two_sigma_pct"], "tolerance %": t["tolerance_pct"],
+        "bias %": data.pct_text(t["bias_pct"]), "±2σ %": data.pct_text(t["two_sigma_pct"], signed=False), "tolerance %": t["tolerance_pct"],
         "answers": ", ".join(t["answers"]), "seeds": ", ".join(str(x) for x in t["seeds"]),
         "started": t["batch"]} for t in tests])
     st.dataframe(tdf, hide_index=True, use_container_width=True,
-                 column_config={"bias %": st.column_config.NumberColumn(format="%+.2f"),
-                                "±2σ %": st.column_config.NumberColumn(format="%.2f"),
+                 column_config={"bias %": st.column_config.TextColumn(alignment="right"),
+                                "±2σ %": st.column_config.TextColumn(alignment="right"),
                                 "tolerance %": st.column_config.NumberColumn(format="± %g")})
     checked = [t for t in tests if t["errors_pct"]]
     if not checked:
@@ -506,8 +506,9 @@ def history_view() -> None:
             "status", "run"]
     df = pd.DataFrame(rows)[cols]
     df["seed"] = df["seed"].astype("Int64")  # blank, not "None", where unknown
-    for c in ("confidence", "time_s", "error_pct"):
+    for c in ("confidence", "time_s"):
         df[c] = pd.to_numeric(df[c])
+    df["error_pct"] = df["error_pct"].map(data.pct_text)  # blank until the trace records the true value
     df[["source", "mode"]] = df[["source", "mode"]].fillna("")
     df["pass"] = df["pass"].map({True: "pass", False: "fail"}).fillna("")  # blank = truth unknown, not a fail
     st.markdown("Click a row to replay that run.")
@@ -523,7 +524,7 @@ def history_view() -> None:
                  hide_index=True, use_container_width=True,
                  column_config={"confidence": st.column_config.NumberColumn(format="%.2f"),
                                 "time_s": st.column_config.NumberColumn("time [s]", format="%.1f"),
-                                "error_pct": st.column_config.NumberColumn("error %", format="%+.2f")})
+                                "error_pct": st.column_config.TextColumn("error %", alignment="right")})
 
 
 if view == "Learn":

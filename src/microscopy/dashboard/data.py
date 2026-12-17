@@ -24,8 +24,12 @@ STAGE_MODULES = ("align", "locate", "measure", "orchestrator", "agent")
 
 
 def list_traces(runs_dir: Path = config.RUNS_DIR) -> list[Path]:
-    """Newest first, the shipped example last."""
+    """Experiment runs newest first, then benchmark (harness) cases newest first, the shipped example last.
+
+    Runs come first so the page opens on an experiment, not on one of the 128 cases a harness run writes.
+    """
     found = sorted(runs_dir.glob("**/trace.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+    found = [p for p in found if is_run(p, runs_dir)] + [p for p in found if not is_run(p, runs_dir)]
     return [*found, EXAMPLE] if EXAMPLE.exists() else found
 
 
@@ -462,6 +466,13 @@ STEP_STYLE = {
     "orchestrator": ("#6b6b6b", "diamond"),
 }
 _SUPERSCRIPT = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def pct_text(value: float | None, signed: bool = True) -> str:
+    """A % for a table cell: "+1.19", "3.53", or blank when not known (Streamlit would write "None")."""
+    if value is None or not math.isfinite(value):
+        return ""
+    return f"{value:+.2f}" if signed else f"{value:.2f}"
 
 
 def format_sci(value: float, unit: str = "") -> str:
