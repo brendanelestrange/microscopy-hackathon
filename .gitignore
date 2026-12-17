@@ -21,3 +21,4 @@ fixtures/*
 !fixtures/mini/
 !fixtures/README.md
 dist/
+.gstack/
