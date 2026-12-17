@@ -9,6 +9,20 @@ why + confidence, the agent's reasoning and the human approval. Also the final p
 ## Interface
 Reads ONLY `trace.jsonl` files (schema: `src/microscopy/trace.py`, fields v, run_id, seq, ts, t, module,
 action, params, image, dose_C, confidence, why, ledger). Frames are PNGs next to the trace.
+
+Experimenter front end (no terminal needed):
+- **Run panel** (sidebar): challenge, seed, source (fake | sandbox), mode (scripted | agent) -> starts
+  `python -m microscopy.orchestrator ...` as a subprocess (`data.orchestrator_cmd`). Always a dry run: the
+  scored-run flags are refused in code and tested. Run is disabled while your run, or any sandbox run started
+  from this dashboard, is going (one sandbox per person). stdout/stderr go to `runs/.dashboard/`.
+- The view switches to the new trace with Live on; a status box shows running / done / the stderr tail.
+- Top of the Run view: briefing card (`challenges.spec`), stage bar align -> locate -> measure -> submit,
+  answer in nm / µm (dimensionless for duty, ratio), confidence, error vs truth, 540 s clock, confidence
+  timeline (`data.timeline`).
+- **History** view: one row per orchestrator run in `runs/` (`data.history`); click a row to replay it.
+  Seed / source / mode are not in the trace, so the dashboard writes `launch.json` next to runs it starts.
+- Error vs truth needs the truth in the trace as `params.truth = {"value": SI}` (`data.truth_of`); the
+  orchestrator does not emit it yet.
 ```
 uv run streamlit run src/microscopy/dashboard/app.py       # replay or live-follow runs/**/trace.jsonl
 uv run python scripts/make_example_trace.py [--agent]       # regenerate the shipped example
@@ -23,6 +37,7 @@ Can a judge understand in 10 s what the agent is doing and why? Live view refres
 
 ## Baseline
 Working replay + live follow with metrics row, image, module why/confidence bars, controls, event table.
+Now: Run button, briefing / stage / answer / clock / confidence timeline, History.
 
 ## Ideas
 Timeline of confidence per module, score-vs-time curve (`scoring.py`), image overlay of candidates and
