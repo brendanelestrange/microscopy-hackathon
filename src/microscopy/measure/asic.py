@@ -4,18 +4,18 @@ Pad: find the square at a 200 um view, centre it, zoom to 1.6x its side, then fi
 along all four sides (erf step + rim nuisance, edges.fit_step), fit a line per side, and report the mean distance
 between opposite lines. Strips that cross the lead or anything else fail the fit checks and drop out.
 
-Tracks: at a 60 um view, find every bright elongated band, fit each one's width (edges.fit_box), group neighbours
-of equal width into steps, and take the N-th step from the left (the strategy's staircase order M1, M2, M3, M4).
-Centre the chosen track, zoom so it is ~40 px wide, turn it upright and fit a blurred box with edge rims.
+Tracks (M1-M4): reworked on the live scored frames of 2026-12-17 (docs/LIVE_CALIBRATION.md). Find the window's four
+bands by stripe orientation at a 300 um view, counting from the M1/M2 boundary; turn the scan so the band's tracks
+run up and down; tune focus and exposure at a probe site; then read the width from the FIRST frame at two fresh
+sites with measure/tracks.py, because the apparent width shrinks with beam dose.
 
-Fake vs live: the fake draws one track per metal level, side by side, and a pad with no buried rim under the
-passivation; live frames show a staircase of many tracks per level and a pad whose outer metal ring is faint.
-Both solvers measure the outermost edge they find, which is the strategies' measurand on live frames too, but
-the live identity checks (rim present, M1/M3 horizontal) are not exercised by the fake.
+The fake draws one wide track per level side by side, not the live window of H/V bands of periodic tracks, so the
+track solver is checked on live crops (tests/test_measure_tracks.py, tests/test_asic_window.py) and in the sandbox.
 """
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
 
@@ -24,7 +24,7 @@ from scipy import ndimage
 
 from microscopy import trace
 from microscopy.instrument import Instrument
-from microscopy.measure import edges, opm, sharpen
+from microscopy.measure import edges, opm, tracks
 from microscopy.types import Result
 
 
@@ -177,131 +177,182 @@ def solve_pad(inst: Instrument) -> Result:
     return Result({"value": value}, g.confidence, why, debug={"frames": frames, "D0": D0, "gates": g.passed})
 
 
-# ---- tracks ---------------------------------------------------------------------------------------------------------
+# ---- tracks (M1-M4): calibrated on the live scored frames of 2026-12-17, see docs/LIVE_CALIBRATION.md ----------------
 
-@dataclass
-class Track:
-    cx: float
-    cy: float
-    length: float  # px
-    width: float  # px, from the box fit
-    vertical: bool
+WINDOW_HFW = 300e-6  # the whole stepped window (4 x ~48 um bands + the empty step) with its left edge in view
+BAND_PRIOR = 48e-6  # band width prior (strategy, SAM log 20); live: 44.6-49.6 um
+SITE_DY = 60e-6  # stage y between probe, A and B sites (window is ~390 um tall live): every measuring site is fresh
+TRACK_PX = 24.0  # measuring view: px across one track (step edges ~0.2 px each -> ~1 % per frame)
+MEASURE_DWELL_T = 5e-7  # 1/3 of the usual dwell: the apparent width shrinks with dose (M4: -40 nm per 7938x frame)
+STRIP = 24
 
 
-def find_tracks(img: np.ndarray) -> list[Track]:
-    """Bright elongated components (length >= 4x thickness, >= 40 px), each width refined by a box fit."""
-    a = opm.as_float(img)
-    m = _bright_mask(a, 0.35, 1.0)
-    lab, _n = ndimage.label(m)
-    out = []
-    for i, sl in enumerate(ndimage.find_objects(lab), 1):
-        comp = lab[sl] == i
-        hh, ww = comp.shape
-        area = float(comp.sum())
-        vertical = hh >= ww
-        length = float(max(hh, ww))
-        thick = area / length
-        if length < 40 or length < 4 * thick:
-            continue
-        cy, cx = ndimage.center_of_mass(comp)
-        cx += sl[1].start
-        cy += sl[0].start
-        # width: profile across the track over its middle half, box fit
-        if vertical:
-            r0, r1 = sl[0].start + hh // 4, sl[0].stop - hh // 4
-            c0, c1 = max(0, int(sl[1].start - 3 * thick - 6)), min(a.shape[1], int(sl[1].stop + 3 * thick + 6))
-            f = a[r0:r1, c0:c1].mean(axis=0)
-            e1, e2 = sl[1].start - c0, sl[1].stop - c0
+def orientation_scores(img: np.ndarray, strip: int = STRIP, block: int = 48) -> tuple[np.ndarray, np.ndarray]:
+    """Per vertical strip: (V, H) = stripe contrast across x (column means per row block) and across y (row means).
+
+    Row blocks keep drift shear from cancelling vertical stripes; a 3-row median removes the single-row scan streaks
+    that otherwise look like horizontal stripes on every live frame.
+    """
+    a = ndimage.median_filter(np.asarray(img, np.float64), size=(3, 1))
+    a = (a - np.median(a)) / (np.percentile(a, 99) - np.percentile(a, 1) + 1e-9)
+    h, w = a.shape
+    ns = w // strip
+    V, H = np.zeros(ns), np.zeros(ns)
+    for k in range(ns):
+        c = a[:, k * strip:(k + 1) * strip]
+        vs = []
+        for r0 in range(0, h - block + 1, block):
+            p = c[r0:r0 + block].mean(axis=0)
+            vs.append(np.var(p - np.linspace(p[0], p[-1], p.size)))
+        V[k] = np.median(vs)
+        q = c.mean(axis=1)
+        H[k] = np.var(q - ndimage.uniform_filter1d(q, 64))
+    return V, H
+
+
+def window_bands(img: np.ndarray, pixel: float, strip: int = STRIP) -> dict:
+    """M1-M4 band spans (u0, u1) in px, anchored on the leftmost wide H->V boundary (the M1/M2 edge).
+
+    No texture threshold: band texture differs ~10x between levels and the window can fill the view. Strips are
+    labelled H or V, runs of one label give the bands; band width = median of interior runs near the prior. The
+    window's own left border is a narrow V run, so both runs at the anchor must be >= 0.6 band wide.
+    Checked on the live window views (M1 run frames 83-84, M2 run 86, M3 run 96): H, V, H, V every time.
+    """
+    V, H = orientation_scores(img, strip)
+    isv = ndimage.median_filter((V > H).astype(float), 3, mode="nearest") > 0.5
+    runs: list[list] = []
+    for k, v in enumerate(isv):
+        if runs and runs[-1][0] == bool(v):
+            runs[-1][2] = k + 1
         else:
-            r0, r1 = max(0, int(sl[0].start - 3 * thick - 6)), min(a.shape[0], int(sl[0].stop + 3 * thick + 6))
-            c0, c1 = sl[1].start + ww // 4, sl[1].stop - ww // 4
-            f = a[r0:r1, c0:c1].mean(axis=1)
-            e1, e2 = sl[0].start - r0, sl[0].stop - r0
-        fit = edges.fit_box(np.arange(len(f), dtype=float), f, float(e1), float(e2))
-        width = fit.width if fit.ok else thick
-        out.append(Track(float(cx), float(cy), length, float(width), vertical))
+            runs.append([bool(v), k, k + 1])
+    n = len(isv)
+    inner = [(r[2] - r[1]) * strip * pixel for r in runs if r[1] > 0 and r[2] < n]
+    near = [w for w in inner if 0.7 * BAND_PRIOR <= w <= 1.3 * BAND_PRIOR]
+    Wb = float(np.median(near)) if near else BAND_PRIOR
+    wk = Wb / pixel / strip  # band width in strips
+    xb = None
+    for a, b in itertools.pairwise(runs):
+        if not a[0] and b[0] and (a[2] - a[1]) >= 0.6 * wk and (b[2] - b[1]) >= 0.6 * wk:
+            xb = b[1] * strip
+            break
+    if xb is None:
+        return {"ok": False, "why": "no wide H->V boundary", "runs": runs}
+    wpx = Wb / pixel
+    bands = [(xb + (k - 1) * wpx, xb + k * wpx) for k in range(4)]
+
+    def orient(u0: float, u1: float) -> str:
+        k0, k1 = int(max(0.0, u0) // strip), int(min(float(n * strip), u1) // strip)
+        if k1 - k0 < 2:
+            return "?"
+        f = float(isv[k0:k1].mean())
+        return "V" if f > 0.7 else ("H" if f < 0.3 else "?")
+
+    orients = [orient(u0 + 0.15 * wpx, u1 - 0.15 * wpx) for u0, u1 in bands]
+    return {"ok": True, "Wb": Wb, "xb": xb, "bands": bands, "orients": orients}
+
+
+def _measure_site(inst: Instrument, what: str) -> dict:
+    m = _api()
+    img, ro = m._frame(inst, what)
+    out = tracks.track_frame(img, m._pixel(ro))
+    trace.emit("measure", "track_site", params={k: out.get(k) for k in ("ok", "W_m", "P_m", "n", "W_spread",
+                                                                          "clipped", "orient", "why")})
     return out
 
 
-def group_steps(tracks: list[Track], ratio: float = 1.1) -> list[list[Track]]:
-    """Order tracks left to right and merge neighbours of the same width (within ratio) and orientation."""
-    keep = [t for t in tracks if t.length >= 0.5 * max(t.length for t in tracks)] if tracks else []
-    keep.sort(key=lambda t: t.cx)
-    steps: list[list[Track]] = []
-    for t in keep:
-        if steps:
-            prev = np.median([q.width for q in steps[-1]])
-            if steps[-1][0].vertical == t.vertical and max(prev, t.width) / max(min(prev, t.width), 1e-9) <= ratio:
-                steps[-1].append(t)
-                continue
-        steps.append([t])
-    return steps
-
-
-def track_frame(img: np.ndarray, pixel: float, w_guess_px: float) -> dict:
-    a = opm.as_float(img)
-    phi, _ = opm.line_angle(a, 4, 600)
-    f = opm.sheared_profile(a, phi)
-    guess = edges.box_guess(f, len(f) / 2, w_guess_px, smooth=max(1.0, w_guess_px / 12))
-    if guess is None:
-        return {"ok": False, "why": "no edges"}
-    e1, e2 = guess
-    if not 0.4 * w_guess_px <= e2 - e1 <= 2.5 * w_guess_px:
-        e1, e2 = len(f) / 2 - w_guess_px / 2, len(f) / 2 + w_guess_px / 2
-    margin = 0.6 * (e2 - e1) + 1e-6 / pixel
-    lo, hi = max(0, int(e1 - margin)), min(len(f), int(e2 + margin) + 1)
-    s = np.arange(lo, hi, dtype=float)
-    fit = edges.fit_box(s, f[lo:hi], e1, e2)
-    cos = math.cos(phi)
-    return {"ok": fit.ok, "W_px": fit.width * cos, "sigma_px": fit.sigma, "rms": fit.rms,
-            "contrast": fit.top - fit.base, "phi_deg": math.degrees(phi), "pixel": pixel}
-
-
 def solve_track(inst: Instrument, level: int) -> Result:
+    """M-level track width on the live window (strategy um-asic-mN-width, reworked on live frames).
+
+    1. srot/rot/tilt/beam shift 0; 300 um view centred where band 1's left edge should be in view; find the bands
+       by orientation and take band `level` counted from the M1/M2 boundary (drift moves the window ~30 um per run,
+       so stage coordinates alone do not identify a band). Identity gate: orientations H, V, H, V.
+    2. Centre the band; srot so its tracks run up and down (width along the fast scan: slow-axis lengths carry the
+       drift, M1 pitch read 2-4 % short along y).
+    3. Probe site (y + SITE_DY): coarse pitch and width at 30 um, zoom to TRACK_PX px per track, focus on the track
+       spectrum, fix the exposure (clipping fakes steps). All the dose of tuning lands here.
+    4. Fresh site A: one frame, then a second for the shrink slope (audit). Fresh site B: one frame.
+       value = mean of the two first frames.
+    """
+    from microscopy.measure import exposure
+
     m = _api()
     g = m.Gates()
-    hfw = m.FOV_M[f"um-asic-m{level}-width"]
-    m._set(inst, "track search view", mag=0.127 / hfw, res=m.RES, dwell=1e-6)
-    img, ro = m._frame(inst, "track search frame")
+    cid = f"um-asic-m{level}-width"
+    tol = _tolerance(cid)
+    want = "H" if level % 2 else "V"
+    c0 = m._controls(inst)
+    x0, y0 = float(c0["stageX"]), float(c0["stageY"])
+    # band N centre ~ window left - (N - 0.5) * band; view centre ~ M1/M2 boundary + one band to the right
+    xv = x0 - (2 - level) * BAND_PRIOR
+    m._set(inst, "window view", srot=0.0, rot=0.0, tilt=0.0, bsX=0.0, bsY=0.0, stageX=xv,
+           mag=0.127 / WINDOW_HFW, res=m.RES, dwell=m.FOCUS_DWELL)
+    img, ro = m._frame(inst, "window frame")
     p = m._pixel(ro)
-    tracks = find_tracks(img)
-    steps = group_steps(tracks)
-    trace.emit("measure", "tracks", params={"steps": [[round(t.width * p * 1e9) for t in st] for st in steps]})
-    if not steps:
-        return Result({}, 0.0, "no tracks in the 60 um view")
-    identified = len(steps) >= level
-    step = steps[level - 1] if identified else steps[-1]
-    # the track nearest the step's centre
-    mx = float(np.mean([t.cx for t in step]))
-    tr = min(step, key=lambda t: abs(t.cx - mx))
-    W0 = tr.width * p
-    box = (slice(int(tr.cy - 4), int(tr.cy + 4)), slice(int(tr.cx - 4), int(tr.cx + 4)))
-    # a zoom of 4x or more follows, so centre to the pixel (the 10 % dead zone left M3 out of the 16 um view)
-    m._centre_on_box(inst, box, ro, "centre the track", dead_frac=0.0)
-    hfw = float(np.clip(W0 * 1024 / 40, 6e-6, 16e-6))
-    m._set(inst, "track measurement view", mag=0.127 / hfw, dwell=1.5e-6)
-    img, ro = m._frame(inst, "frame A")
-    img, ro = m._upright(inst, img, ro, 4, 600)
-    fa = track_frame(img, m._pixel(ro), W0 / m._pixel(ro))
-    tol = _tolerance(f"um-asic-m{level}-width")
-    focus, fa = sharpen.sharpen(inst, fa, lambda im, px: track_frame(im, px, W0 / px), tol)
-    frames = [fa]
-    img, ro = m._frame(inst, "frame B")
-    frames.append(track_frame(img, m._pixel(ro), W0 / m._pixel(ro)))
-    good = [f for f in frames if f.get("ok")]
-    if not good:
-        return Result({"value": W0}, 0.1, "box fit failed: 60 um-view width", debug={"frames": frames})
-    vals = [f["W_px"] * f["pixel"] for f in good]
+    wb = window_bands(img, p)
+    trace.emit("measure", "window_bands", params={k: wb.get(k) for k in ("ok", "Wb", "xb", "orients", "why")})
+    if not wb.get("ok"):
+        return Result({}, 0.0, f"window bands not found ({wb.get('why')})", debug={"bands": wb})
+    u0, u1 = wb["bands"][level - 1]
+    pattern_ok = all(o in (e, "?") for o, e in zip(wb["orients"], "HVHV", strict=True))
+    g.check("identity: bands H,V,H,V", pattern_ok and wb["orients"][level - 1] == want)
+    uc = (u0 + u1) / 2
+    xc = xv - (uc - 511.5) * p
+    # 2. upright tracks: M1/M3 run along x at srot 0 -> turn the scan by pi/2
+    srot = math.pi / 2 if want == "H" else 0.0
+    m._set(inst, "probe site, tracks upright", stageX=xc, stageY=y0 + SITE_DY, srot=srot,
+           mag=0.127 / 30e-6, dwell=m.FOCUS_DWELL)
+    applied = float(m._controls(inst).get("srot", srot))
+    if want == "H" and abs(applied - srot) > 0.05:  # out of range: the other quarter turn is just as upright
+        m._set(inst, "tracks upright (other sign)", srot=-math.pi / 2)
+    img, ro = m._frame(inst, "probe frame 30 um")
+    pr = tracks.track_frame(img, m._pixel(ro))
+    if not pr.get("ok"):
+        f = m.focus_ladder(inst, 3.0, 300.0)
+        img, ro = m._frame(inst, "probe frame after focus")
+        pr = tracks.track_frame(img, m._pixel(ro))
+        trace.emit("measure", "probe_focus", params=f)
+    if not pr.get("ok"):
+        return Result({}, 0.0, f"no tracks at the probe site ({pr.get('why')})", debug={"bands": wb, "probe": pr})
+    W0, P0 = pr["W_m"], pr["P_m"]
+    g.check("upright", pr["orient"] == "V")
+    # 3. measuring view, tuned at the probe site
+    hfw = float(np.clip(1024 * W0 / TRACK_PX, 4e-6, 60e-6))
+    m._set(inst, "measuring view (probe site)", mag=0.127 / hfw, dwell=MEASURE_DWELL_T)
+    pmin, pmax = 0.6 * P0 / (hfw / 1024), 1.6 * P0 / (hfw / 1024)
+    m.focus_ladder(inst, max(pmin, 3.0), pmax)
+    img, ro = exposure.unclipped_frame(inst)
+    tune = tracks.track_frame(img, m._pixel(ro))
+    # 4. fresh sites
+    m._set(inst, "site A", stageY=y0)
+    a1 = _measure_site(inst, "site A frame 1")
+    a2 = _measure_site(inst, "site A frame 2 (shrink check)")
+    m._set(inst, "site B", stageY=y0 - SITE_DY)
+    b1 = _measure_site(inst, "site B frame 1")
+    firsts = [f for f in (a1, b1) if f.get("ok") and f["W_spread"] <= 0.12]
+    if not firsts:
+        alt = [f for f in (a2, tune) if f.get("ok")]
+        if not alt:
+            return Result({"value": W0}, 0.1, "no track fits at the measuring sites: 30 um probe width",
+                          debug={"bands": wb, "probe": pr, "sites": [a1, a2, b1]})
+        firsts = alt
+        g.check("first frames usable", False)
+    vals = [f["W_m"] for f in firsts]
     value = float(np.mean(vals))
-    f0 = good[0]
-    g.check("identity: >= N steps", identified)
-    g.check("G4 sampling", f0["W_px"] >= 20)
-    g.check("G5 blur", f0["sigma_px"] <= 0.4 * f0["W_px"])
-    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
-    g.check("G8 coarse", abs(W0 - value) / value <= 0.15)
-    g.check("G9 plausible", 0.1e-6 <= value <= 5e-6)
-    if focus:
-        frames[0]["sharpen"] = focus
-    why = (f"M{level}: step {level} of {len(steps)} from the left; box fit with edge rims, "
-           f"{f0['W_px']:.1f} px, blur {f0['sigma_px']:.1f} px; gates failed: {g.failed() or 'none'}")
-    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "W0": W0, "gates": g.passed})
+    _w0, slope = tracks.zero_dose([a1.get("W_m", math.nan), a2.get("W_m", math.nan)])
+    f0 = firsts[0]
+    g.check("G4 tracks", min(f["n"] for f in firsts) >= 4)
+    g.check("G4 sampling", f0["W_px"] >= 12)
+    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 2)
+    g.check("G6 unclipped", max(f["clipped"] for f in firsts) <= 0.01)
+    g.check("G7 spread", max(f["W_spread"] for f in firsts) <= 0.08)
+    g.check("G8 pitch vs probe", abs(f0["P_m"] / P0 - 1) <= 0.05)
+    g.check("G8 dose shrink < tol", not math.isfinite(slope) or abs(slope) / value <= tol)
+    g.check("G9 duty", 0.15 <= value / f0["P_m"] <= 0.85)
+    why = (f"M{level}: band {level} of H,V,H,V {''.join(wb['orients'])} (band {wb['Wb'] * 1e6:.0f} um); "
+           f"first frames at fresh sites {', '.join(f'{v * 1e9:.0f}' for v in vals)} nm, pitch "
+           f"{f0['P_m'] * 1e9:.0f} nm, shrink {slope * 1e9 if math.isfinite(slope) else 0:.0f} nm/frame; "
+           f"gates failed: {g.failed() or 'none'}")
+    return Result({"value": value}, g.confidence, why,
+                  debug={"bands": wb, "probe": pr, "tune": tune, "sites": [a1, a2, b1], "W0": W0, "P0": P0,
+                         "gates": g.passed})

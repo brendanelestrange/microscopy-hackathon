@@ -16,7 +16,7 @@ import numpy as np
 from microscopy import align
 from microscopy.challenges import TargetSpec
 from microscopy.instrument import Instrument
-from microscopy.measure import asic, bands, comb, duty, opm, pillar, spiral
+from microscopy.measure import asic, bands, comb, duty, opm, pillar, spiral, tracks
 from microscopy.measure import disc as discmod
 from microscopy.measure.generic import Measurement
 from microscopy.measure.generic import measure_feature as generic_measure_feature
@@ -58,12 +58,10 @@ def _frame_value(cid: str, img: np.ndarray, ro: dict, pixel: float) -> tuple[flo
         s = np.asarray(f["sides_px"])
         return f["side_px"] * pixel, f["side_px"], len(s), float(np.std(s) / np.mean(s)), f
     if cid.startswith("um-asic-m"):
-        tracks = asic.find_tracks(img)
-        if not tracks:
-            return nan, nan, 0, nan, {"why": "no tracks"}
-        t = min(tracks, key=lambda q: math.hypot(q.cx - 512, q.cy - 384))  # the one the agent centred
-        f = asic.track_frame(img, pixel, t.width)
-        return (f["W_px"] * pixel, f["W_px"], 1, nan, f) if f.get("ok") else (nan, nan, 0, nan, f)
+        f = tracks.track_frame(img, pixel)  # median over every track in view; drift- and halo-robust (live)
+        if not f.get("ok"):
+            return nan, nan, 0, nan, f
+        return f["W_m"], f["W_px"], f["n"], f["W_spread"], f
     if cid in ("um-mems-width", "um-mems-gap"):
         q = cid.removeprefix("um-mems-")
         f = comb.comb_frame(img, pixel, q)

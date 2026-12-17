@@ -82,3 +82,24 @@ All four agree with the "wrong" labels above. They are calibration targets for t
 - **Checked.** `tests/test_measure_tracks.py` (9 tests): synthetic tracks with shear and halo recover width and
   pitch within 1 %; live M4 fresh crop 974 nm (full frame 965); live dosed crop is >12 % narrower at the same
   pitch; live M1 horizontal crop 228 nm (dosed frame).
+
+### 2. `asic.solve_track` rewritten (M1-M4), `asic.window_bands` (new), `feature.py` M branch
+- **What.** (1) 300 um window view at srot/rot/tilt/beam-shift 0, centred so the M1/M2 boundary is in view;
+  `window_bands` labels 24-px strips H/V from stripe contrast (row-block column means for V, 3-row-median row
+  means for H), takes runs, band width = median interior run, anchor = leftmost H->V boundary with both runs
+  >= 0.6 band. (2) Centre band N; srot pi/2 for M1/M3 (falls back to -pi/2), 0 for M2/M4. (3) Probe site
+  (+60 um in y): 30 um frame for coarse pitch/width, zoom to 24 px per track, focus ladder on the track
+  spectrum, `exposure.unclipped_frame`. (4) Fresh site A: frame 1 (+ frame 2 for the shrink slope), fresh
+  site B: frame 1, at dwell 5e-7. Value = mean of the two first frames. Gates: band identity H,V,H,V; >= 4
+  tracks; A/B within tol/2; unclipped; spread; pitch vs probe; shrink per frame < tol; duty 0.15-0.85.
+  `measure_feature` (agent tool) uses `tracks.track_frame` for M challenges instead of the bright-component box.
+- **Why.** Band counting answers the drift finding (window moved ~30 um between runs); srot answers the slow-axis
+  scale error; probe-site tuning + first-frame-at-fresh-site answers the dose shrinkage; the exposure step
+  answers clipping. The old path picked bright components at 60 um, which on live frames is a period-wide box.
+- **Helps what exists.** Keeps the orchestrator contract (`solve(inst, briefing) -> Result`), reuses
+  `focus_ladder`, `exposure.unclipped_frame`, `Gates`, trace events. The old `find_tracks/group_steps/
+  track_frame` are removed (only used by this solver and `feature.py`).
+- **Checked.** `tests/test_asic_window.py` on two live window views (both H,V,H,V; the view with the window's
+  border in it is not fooled by the border); full suite 312 passed, ruff clean. The fake M4 case is removed from
+  `test_solve_on_fake_target_within_tolerance` because the fake draws one wide track per level, not periodic
+  H/V bands (comment in the test says so). Sandbox runs: next entry.

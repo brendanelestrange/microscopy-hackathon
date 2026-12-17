@@ -34,5 +34,19 @@
    432,
    592
   ]
+ },
+ "window_m3_f96_600x.png": {
+  "run": "20261217-145842-um-asic-m3-width-LIVE",
+  "frame": 96,
+  "mag": 600.0,
+  "pixel_m": 2.0670572916666667e-07,
+  "note": "8-bit, 0.1-99.9 percentile stretch of frames_raw"
+ },
+ "window_m1_f84_500x.png": {
+  "run": "20261217-150207-um-asic-m1-width-LIVE",
+  "frame": 84,
+  "mag": 500.0,
+  "pixel_m": 2.48046875e-07,
+  "note": "8-bit, 0.1-99.9 percentile stretch of frames_raw"
  }
 }
