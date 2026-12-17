@@ -41,7 +41,10 @@ WRITE_BUDGET = 180
 DEADLINE_MARGIN_S = 30.0
 MIN_WRITES_LEFT = 10  # stop calling Claude below this: the submit itself is a write
 WARN_TURNS_LEFT = 6  # tell Claude to propose when this few turns remain...
-WARN_WRITES_LEFT = 45  # ...or this few actions (a scripted measure takes ~20-40)  # stop asking Claude this long before SUBMIT_DEADLINE_S
+WARN_WRITES_LEFT = 45  # ...or this few actions (a scripted measure takes ~20-40)
+# Worst-case actions per heavy tool, from the live scored traces of 2026-12-17 (max seen, rounded up).
+TOOL_WRITES = {"refocus": 70, "run_stage/align": 30, "run_stage/locate": 20, "run_stage/measure": 20,
+               "autofocus": 15, "align_column": 15, "measure_feature": 15}  # stop asking Claude this long before SUBMIT_DEADLINE_S
 SETTABLE = {"focus", "stigX", "stigY", "mag", "srot", "rot", "tilt", "res", "dwell", "contrast", "brightness",
             "gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY", "spot", "detector"}
 
@@ -124,6 +127,11 @@ class Tools:
         fn = getattr(self, f"t_{name}", None)
         if fn is None or not isinstance(args, dict):
             raise ValueError(f"unknown tool or bad input: {name}")
+        key = f"{name}/{args.get('name')}" if name == "run_stage" else name
+        need = TOOL_WRITES.get(key, 0)
+        left = WRITE_BUDGET - self.inst.ledger.writes
+        if need and left - need < MIN_WRITES_LEFT:  # live um-lens-period: refocus ran past the 180-action budget
+            raise ValueError(f"{key} needs up to {need} actions but only {left} are left: call propose_submit now")
         return fn(**args)
 
     def t_get_state(self) -> str:

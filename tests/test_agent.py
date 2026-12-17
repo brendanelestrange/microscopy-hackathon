@@ -158,8 +158,20 @@ def test_budget_warning_before_turns_run_out(monkeypatch):
     from microscopy import config
 
     monkeypatch.setattr(config, "LLM_MAX_TURNS", 8)
-    res, llm, events, _ = go([("get_state", {})] * 8)
+    _res, llm, events, _ = go([("get_state", {})] * 8)
     assert any(e["action"] == "budget_warning" for e in events)
     texts = [b.get("text", "") for r in llm.requests for b in (r["messages"][-1]["content"]
              if isinstance(r["messages"][-1]["content"], list) else [])]
     assert any("Budget nearly spent" in t for t in texts)
+
+
+def test_heavy_tool_refused_when_actions_would_run_out():
+    """Live um-lens-period: a refocus (39-64 actions) ran past the 180-action budget and the run ended unsubmitted."""
+    from microscopy.orchestrator import agent
+
+    inst = FakeInstrument.for_challenge(CID, seed=1)
+    tools = agent.Tools(inst, challenges.briefing(CID), None)
+    inst.ledger.writes = agent.WRITE_BUDGET - 50
+    with pytest.raises(ValueError, match="call propose_submit now"):
+        tools.call("refocus", {})
+    assert tools.call("get_state", {})  # cheap tools still work
