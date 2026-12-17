@@ -169,7 +169,7 @@ class PeriodChoice:
 
 
 def harmonic_period(rows: np.ndarray, min_px: float, max_px: float, max_m: int = 6) -> PeriodChoice | None:
-    """Longest supported period from a stack of row profiles (rows x columns, already de-skewed).
+    """Best-repeating supported period from a stack of row profiles (rows x columns, already de-skewed).
 
     Candidates L_m = m / f_s for the strongest spectral peak f_s. L_m is supported if R(L_m) - R(L_d) > 3 sigma for
     every proper divisor d of m (R = normalised autocorrelation, sigma from 4 interleaved sub-profiles). A true
@@ -220,7 +220,13 @@ def harmonic_period(rows: np.ndarray, min_px: float, max_px: float, max_m: int =
                 ok_m = False
         if ok_m:
             supported.append(m)
-    m_best = max(supported)
+    # Of the supported lags, a true period repeats best: take the highest R, and among those within 3 sigma of it the
+    # shortest (a multiple of the period repeats as well, and the divisor test already removed most of those).
+    # "Longest supported" alone picked 5/3 P on fake mems seed 9: L_5 passed the gain test against L_1 but repeats
+    # worse than L_3 = P.
+    rs = {m: _r_at(r, cands[m]) for m in supported}
+    r_top = max(rs.values())
+    m_best = min(m for m in supported if rs[m] >= r_top - 3 * max(sig_g, 0.003))
     choice = PeriodChoice(cands[m_best], m_best, {f"{a}/{b}": v for (a, b), v in gains.items()}, sig_g)
     for (m, d), gv in gains.items():
         if 2 * sig_g < gv < 4 * sig_g:

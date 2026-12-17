@@ -66,16 +66,17 @@ def coarse_disc(img: np.ndarray, min_r_px: float = 8.0) -> Disc | None:
     return None
 
 
-def _model(r, B, L, m, re, s, A=0.0):
-    """Blurred step from L (+ slope m) inside to B outside, 50 % point at re, plus an optional edge rim of height A.
+def _model(r, B, L, m, re, s, A=0.0, dr=0.0):
+    """Blurred step from L (+ slope m) inside to B outside, 50 % point at re, plus an edge rim of height A at re + dr.
 
-    The rim is the SEM edge effect: a bright line centred on the edge, as wide as the blur. Fitting it separately
-    keeps it from pulling the step's 50 % point outward (it did, by +0.3 % of D on every fake seed). With no rim
-    (BSE, PLAYBOOK 7.5) A fits to ~0 and the model is the strategy's plain erf step.
+    The rim is the SEM edge effect: a bright line along the edge, as wide as the blur. Fitting it separately keeps
+    it from moving the step's 50 % point. Its offset dr is free (bounded to +-3 blur widths): on the fake it sits just
+    inside the edge (a rim centred on re biased D by -0.18 %; leaving it out, +0.3 %), and where it sits on live
+    frames is not known. With no rim (BSE, PLAYBOOK 7.5) A fits to ~0 and the model is the strategy's erf step.
     """
     s = max(s, 1e-3)
     step = B + (L + m * (r - re) - B) * 0.5 * special.erfc((r - re) / (math.sqrt(2) * s))
-    return step + A * np.exp(-0.5 * ((r - re) / s) ** 2)
+    return step + A * np.exp(-0.5 * ((r - re - dr) / s) ** 2)
 
 
 def rim_rays(img: np.ndarray, d: Disc, n: int = 720) -> tuple[np.ndarray, np.ndarray, dict]:
@@ -126,16 +127,16 @@ def rim_rays(img: np.ndarray, d: Disc, n: int = 720) -> tuple[np.ndarray, np.nda
         rw, vw = r[win], v[win]
         inn = (rw >= re0 - 6) & (rw <= re0 - 3)
         p0 = [float(np.median(vw[rw >= re0 + 4])) if (rw >= re0 + 4).any() else 0.0,
-              float(np.median(vw[inn])) if inn.any() else 1.0, 0.0, re0, 1.0, 0.0]
+              float(np.median(vw[inn])) if inn.any() else 1.0, 0.0, re0, 1.0, 0.0, 0.0]
         span = abs(p0[1] - p0[0]) / 6
         try:
             fit = optimize.least_squares(lambda q, rw=rw, vw=vw: _model(rw, *q) - vw, p0,
-                                         bounds=([-np.inf, -np.inf, -span - 1e-9, re0 - 3, 0.2, 0.0],
-                                                 [np.inf, np.inf, span + 1e-9, re0 + 3, 6.0, np.inf]))
+                                         bounds=([-np.inf, -np.inf, -span - 1e-9, re0 - 3, 0.2, 0.0, -4.0],
+                                                 [np.inf, np.inf, span + 1e-9, re0 + 3, 6.0, np.inf, 4.0]))
         except ValueError:
             drops["fit"] += 1
             continue
-        B, L, m, re, s, _rim = fit.x
+        B, L, m, re, s, _rim, _dr = fit.x
         if not fit.success or abs(re - re0) > 2 or not (0.3 <= s <= 5) or (L - B) < 5 * bg_std / 3:
             drops["fit"] += 1
             continue
@@ -210,9 +211,9 @@ def _profile_radius(img: np.ndarray, d: Disc) -> float:
     span = abs(hi - lo) / 6
     win = (rb >= d.r - 6) & (rb <= d.r + 10)
     try:
-        fit = optimize.least_squares(lambda q: _model(rb[win], *q) - v[win], [lo, hi, 0.0, d.r, 1.0, 0.0],
-                                     bounds=([-np.inf, -np.inf, -span - 1e-9, d.r - 3, 0.2, 0.0],
-                                             [np.inf, np.inf, span + 1e-9, d.r + 3, 6.0, np.inf]))
+        fit = optimize.least_squares(lambda q: _model(rb[win], *q) - v[win], [lo, hi, 0.0, d.r, 1.0, 0.0, 0.0],
+                                     bounds=([-np.inf, -np.inf, -span - 1e-9, d.r - 3, 0.2, 0.0, -4.0],
+                                             [np.inf, np.inf, span + 1e-9, d.r + 3, 6.0, np.inf, 4.0]))
         return float(fit.x[3])
     except ValueError:
         return math.nan

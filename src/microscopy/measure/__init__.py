@@ -109,7 +109,7 @@ def _peak_power(img: np.ndarray, min_px: float, max_px: float) -> tuple[float, f
 
 
 def focus_ladder(inst: Instrument, min_px: float, max_px: float, step: float = 25e-6, strong_snr: float = 200.0,
-                 max_out: int = 5) -> dict:
+                 max_out: int = 5, first: tuple[float, float] | None = None) -> dict:
     """Find the signal window by stepping outward, then bracket and fit a parabola to log peak power.
 
     Deviation from the strategies (PLAYBOOK section 1 trade rule): if the first frame's peak is already strong
@@ -132,6 +132,8 @@ def focus_ladder(inst: Instrument, min_px: float, max_px: float, step: float = 2
             seen[fz] = _peak_power(img, min_px, max_px)
         return seen[fz]
 
+    if first is not None:  # the caller already read the peak at the current focus
+        seen[f_start] = first
     _lp, snr = read(f_start)
     f0 = f_start if snr >= 6 else None
     if f0 is None:
@@ -170,6 +172,67 @@ def focus_ladder(inst: Instrument, min_px: float, max_px: float, step: float = 2
         best = float(z[int(np.argmax(y))])
     go(best, "focus at vertex")
     return {"focus": best, "frames": len(seen), "found": True, "bracket": True}
+
+
+def _edge_strength(img: np.ndarray, smooth_px: float = 6.0) -> float:
+    """Mean of the strongest 0.5 % of smoothed gradients, minus the median: the sharpness of whatever edges there are.
+
+    Tenengrad on the raw frame was flat with focus at 60 um (pixel noise over the whole frame outweighs a target
+    that fills 4 % of it). Smoothing 6 px keeps the blurred target's outline measurable far from focus: on the fake
+    lens field at 60 um this fell steadily from focus out to +-750 um on every seed tried (2 px: flat past 150 um).
+    """
+    from scipy import ndimage
+
+    g = ndimage.gaussian_gradient_magnitude(opm.as_float(img), smooth_px)
+    top = np.partition(g.ravel(), -int(0.005 * g.size))[-int(0.005 * g.size):]
+    return float(np.mean(top) - np.median(g))
+
+
+def _hill_focus(inst: Instrument, step: float, max_steps: int) -> tuple[float, int]:
+    """Step focus in the improving direction until the edge strength drops, then a parabola through the top three."""
+    f0 = float(_controls(inst)["focus"])
+    seen: dict[float, float] = {}
+    cur = [f0]
+
+    def score(fz: float) -> float:
+        if fz not in seen:
+            if fz != cur[0]:
+                _set(inst, "coarse focus step", focus=fz)
+                cur[0] = fz
+            img, _ = _frame(inst, "coarse focus frame")
+            seen[fz] = math.log(max(_edge_strength(img), 1e-12))
+        return seen[fz]
+
+    d = step if score(f0 + step) > score(f0) else -step
+    f = f0
+    for _ in range(max_steps):
+        if score(f + d) <= score(f):
+            break
+        f += d
+    best = max(seen, key=seen.get)
+    z = [best - step, best, best + step]
+    if all(q in seen for q in z):
+        y = [seen[q] for q in z]
+        den = y[0] - 2 * y[1] + y[2]
+        if den < 0:
+            best = float(best + 0.5 * step * (y[0] - y[2]) / den)
+    if best != cur[0]:
+        _set(inst, "coarse focus", focus=best)
+    return best, len(seen)
+
+
+def coarse_focus(inst: Instrument, hfw: float = 60e-6, step: float = 150e-6) -> dict:
+    """Focus coarse enough for the 15 um spectral ladder to see the lattice: 60 um view, 150 um steps, parabola.
+
+    After align + locate the fake's focus was 18-538 um off for lens-period (dev seeds), which blurs a 0.5 um
+    lattice to nothing at 15 um; the ladder there (+-125 um reach) then locked onto noise at twice the period.
+    """
+    _set(inst, "coarse focus view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
+    start = float(_controls(inst)["focus"])
+    f, n = _hill_focus(inst, step, 8)
+    out = {"start": start, "focus": f, "frames": n}
+    trace.emit("measure", "coarse_focus", params=out)
+    return out
 
 
 # ---- um-mems-pitch -------------------------------------------------------------------------------------------------
@@ -425,10 +488,23 @@ def solve_grating_pitch(inst: Instrument) -> Result:
 def solve_lens_period(inst: Instrument) -> Result:
     g = Gates()
     hfw = 15e-6
-    _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
     pix = hfw / 1024
     min_px, max_px = max(0.135e-6 / pix, 5.0), 1.4e-6 / pix  # plausibility band 0.135-1.4 um
-    foc = focus_ladder(inst, min_px, max_px)
+    _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
+    img, _ = _frame(inst, "lattice check frame")
+    first = _peak_power(img, min_px, max_px)
+    cf = None
+    # Lattice peak SNR on the fake (dev seeds, 15 um view): 3e5-8e5 in focus, >= 1e5 within ~50 um on every seed,
+    # 30-2500 at 131 um. Below 1e5 focus may be past the 15 um ladder's reach, so focus coarsely first; the same
+    # bar decides whether the ladder may skip its bracket (at 200, it measured 131 um out of focus: +2.5 %).
+    # Calibrated on the fake only: live SNR scale is unknown, and a low bar there costs ~9 s, not the answer.
+    strong = 1e5
+    if first[1] < strong:
+        cf = coarse_focus(inst)
+        _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
+        first = None
+    foc = focus_ladder(inst, min_px, max_px, strong_snr=strong, first=first)
+    foc["coarse"] = cf
     _set(inst, "measurement dwell", dwell=1e-6)
     frames, lats = [], []
     for name in ("frame A", "frame B"):

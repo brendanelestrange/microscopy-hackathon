@@ -15,9 +15,10 @@ import numpy as np
 from microscopy import align, config, trace
 from microscopy.challenges import spec_for
 from microscopy.instrument import Instrument
-from microscopy.locate.detect import Candidate, find_candidates, structure_map
+from microscopy.locate.detect import Candidate, find_candidates
 from microscopy.locate.overview import StageMap, take_overview
 from microscopy.locate.recognise import find_target
+from microscopy.locate.salient import salient_spot
 from microscopy.locate.search import raster_search
 from microscopy.outage import keep_trying
 from microscopy.types import Briefing, Result
@@ -27,14 +28,14 @@ __all__ = ["Candidate", "StageMap", "find_candidates", "find_target", "raster_se
 STAGE_LIM = 6e-4  # the stage control stops here
 
 
-def _busiest_spot(stage_map: StageMap) -> Candidate:
-    """Fallback when no shape matches: the spot with the most edges. A guess, but it costs no extra writes."""
-    k = 8
-    busy = structure_map(stage_map.image, bin_k=k)
-    r, c = np.unravel_index(int(np.argmax(busy)), busy.shape)
-    row, col = (r + 0.5) * k, (c + 0.5) * k
+def _salient_spot(stage_map: StageMap) -> Candidate:
+    """Fallback when no shape matches: the middle of whatever stands out from the background, dust ignored.
+
+    A guess, but it costs no extra writes. See salient.py for why it is not simply the spot with the most edges.
+    """
+    row, col, score = salient_spot(stage_map)
     x, y = stage_map.to_stage(row, col)
-    return Candidate(float(col), float(row), x, y, 0.0, "fallback: busiest spot")
+    return Candidate(float(col), float(row), x, y, score, "fallback: most salient spot, dust ignored")
 
 
 def solve(inst: Instrument, briefing: Briefing) -> Result:
@@ -49,14 +50,14 @@ def solve(inst: Instrument, briefing: Briefing) -> Result:
         keep_trying(lambda: inst.set(**beam), "beam settings for locating")
     stage_map = take_overview(inst)
     found = find_target(stage_map, spec)
-    best = found or _busiest_spot(stage_map)
+    best = found or _salient_spot(stage_map)
     x, y = (float(np.clip(p, -STAGE_LIM, STAGE_LIM)) for p in (best.stage_x, best.stage_y))
     keep_trying(lambda: inst.set(stageX=x, stageY=y, mag=0.127 / config.FOCUS_FOV_M), "moving to the target")
     focus_score = align.autofocus(inst)
     if found:
         why = f"recognised {spec.feature} by shape (match {best.score:.2f}); position not refined, uncalibrated"
     else:
-        why = f"nothing on the map looks like {spec.feature}: went to the busiest spot (a guess)"
+        why = f"nothing on the map looks like {spec.feature}: went to the most salient non-dust spot (a guess)"
     res = Result({"x": x, "y": y}, 0.0, why, debug={"candidate": best.to_dict(), "recognised": found is not None, "focus_score": focus_score})
     trace.result("locate", res)
     return res

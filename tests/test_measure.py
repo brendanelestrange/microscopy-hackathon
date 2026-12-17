@@ -64,7 +64,8 @@ def test_disc_radius_with_edge_rim():
     r_true = 180.4
     yy, xx = np.indices((768, 1024), dtype=float)
     rr = np.hypot(xx - 515.3, yy - 380.8)
-    img = (rr < r_true).astype(float) + 0.8 * np.exp(-0.5 * ((rr - r_true) / 1.5) ** 2)  # bright rim at the edge
+    # bright rim just inside the edge, as on live frames (main PR 12: "fake: draw the SEM edge rim inside features")
+    img = (rr < r_true).astype(float) * (1 + 0.8 * np.exp(-0.5 * ((rr - (r_true - 1.5)) / 1.5) ** 2))
     img = ndimage.gaussian_filter(img, 1.5) + 0.03 * RNG.standard_normal(img.shape)
     d = disc.measure_disc(img)
     assert d is not None
