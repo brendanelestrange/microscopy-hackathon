@@ -1,0 +1,538 @@
+"""Measure: one value in SI units, built from strategy/PLAYBOOK.md and strategy/challenges/*.md.
+
+Implemented (the four highest points-per-hour challenges in strategy/README.md):
+    um-mems-pitch         4-edge comb fit over the whole comb in view         (strategy um-mems-pitch.md)
+    um-pic-grating-pitch  anti-harmonic period + comb fit + Fourier check     (strategy um-pic-grating-pitch.md)
+    um-lens-period        2-D lattice basis, ML frequency + projection comb   (strategy um-lens-period.md)
+    um-lens-diameter      720 rim rays, erf fit with inside slope, circle fit (strategy um-lens-diameter.md)
+The other 12 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
+placeholder (FALLBACK_VALUE), which scores 0 like no answer.
+
+Every solver ends in the same policy (PLAYBOOK section 9): always return a value; gates only set confidence.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from microscopy import trace
+from microscopy.challenges import spec_for
+from microscopy.instrument import Instrument
+from microscopy.measure import disc as discmod
+from microscopy.measure import opm
+from microscopy.measure.lattice import measure_lattice
+from microscopy.outage import keep_trying
+from microscopy.types import Briefing, Result
+
+__all__ = ["FALLBACK_VALUE", "solve"]
+
+FALLBACK_VALUE = 1e-6  # placeholder the orchestrator submits when there is no answer: almost surely wrong
+RES = "1024x768"
+FOCUS_DWELL = 6e-7
+MEASURE_DWELL = 1.5e-6
+
+
+# ---- instrument helpers -------------------------------------------------------------------------------------------
+
+def _set(inst: Instrument, what: str, **values) -> None:
+    keep_trying(lambda: inst.set(**values), what)
+
+
+def _frame(inst: Instrument, what: str = "frame") -> tuple[np.ndarray, dict]:
+    return keep_trying(inst.acquire, what)
+
+
+def _controls(inst: Instrument) -> dict:
+    return keep_trying(inst.controls, "reading controls")
+
+
+def _pixel(ro: dict) -> float:
+    """Readout pixel wins; mismatches with hfw/1024 and 0.127/mag/1024 are logged (PLAYBOOK 8.1)."""
+    p = float(ro.get("pixel") or 0.127 / float(ro["mag"]) / 1024)
+    alt = 0.127 / float(ro["mag"]) / 1024
+    if abs(p / alt - 1) > 1e-3:
+        trace.emit("measure", "pixel_mismatch", params={"pixel": p, "from_mag": alt})
+    return p
+
+
+def _upright(inst: Instrument, img: np.ndarray, ro: dict, min_px: float, max_px: float) -> tuple[np.ndarray, dict]:
+    """Make straight lines run up and down with srot, checking the sign on the next frame (strategy G2)."""
+    phi, snr = opm.line_angle(img, min_px, max_px)
+    if snr < 8 or abs(phi) < math.radians(3):
+        return img, ro
+    s0 = float(_controls(inst).get("srot", 0.0))
+    _set(inst, "turning the lines upright", srot=s0 - phi)
+    img2, ro2 = _frame(inst, "orientation check")
+    phi2, _ = opm.line_angle(img2, min_px, max_px)
+    if abs(phi2) > abs(phi):  # wrong sign: rotate the other way
+        _set(inst, "turning the lines upright (other sign)", srot=s0 + phi)
+        img2, ro2 = _frame(inst, "orientation check")
+    trace.emit("measure", "upright", params={"phi_deg": math.degrees(phi), "after_deg": math.degrees(phi2)})
+    return img2, ro2
+
+
+@dataclass
+class Gates:
+    passed: dict[str, bool] = field(default_factory=dict)
+
+    def check(self, name: str, ok: bool) -> bool:
+        self.passed[name] = bool(ok)
+        return bool(ok)
+
+    @property
+    def confidence(self) -> float:
+        return sum(self.passed.values()) / max(len(self.passed), 1)
+
+    def failed(self) -> list[str]:
+        return [k for k, v in self.passed.items() if not v]
+
+
+# ---- focus ladder on spectral peak power (grating 3.0 / lens-period 3.3) -------------------------------------------
+
+def _peak_power(img: np.ndarray, min_px: float, max_px: float) -> tuple[float, float]:
+    """(log power, snr) of the strongest periodic component with a period in [min_px, max_px]."""
+    a = np.asarray(img, np.float64)
+    a = a - a.mean()
+    h, w = a.shape
+    p = np.abs(np.fft.rfft2(a * np.outer(np.hanning(h), np.hanning(w)))) ** 2
+    fy = np.fft.fftfreq(h)[:, None]
+    fx = np.fft.rfftfreq(w)[None, :]
+    fr = np.hypot(fx, fy)
+    band = (fr >= 1 / max_px) & (fr <= 1 / min_px)
+    if not band.any():
+        return -math.inf, 0.0
+    pk = float(p[band].max())
+    return math.log(max(pk, 1e-300)), pk / max(float(np.median(p[band])), 1e-300)
+
+
+def focus_ladder(inst: Instrument, min_px: float, max_px: float, step: float = 25e-6, strong_snr: float = 200.0,
+                 max_out: int = 5) -> dict:
+    """Find the signal window by stepping outward, then bracket and fit a parabola to log peak power.
+
+    Deviation from the strategies (PLAYBOOK section 1 trade rule): if the first frame's peak is already strong
+    (snr >= strong_snr), the 4-frame bracket is skipped. A period is the position of a spectral peak, which blur
+    does not move, so the bracket's ~12 s (2.4 % of the score) buys nothing once the peak is clearly measurable.
+    """
+    f_start = float(_controls(inst)["focus"])
+    seen: dict[float, tuple[float, float]] = {}
+    cur = [f_start]
+
+    def go(fz: float, what: str) -> None:
+        if fz != cur[0]:
+            _set(inst, what, focus=fz)
+            cur[0] = fz
+
+    def read(fz: float) -> tuple[float, float]:
+        if fz not in seen:
+            go(fz, "focus step")
+            img, _ = _frame(inst, "focus frame")
+            seen[fz] = _peak_power(img, min_px, max_px)
+        return seen[fz]
+
+    _lp, snr = read(f_start)
+    f0 = f_start if snr >= 6 else None
+    if f0 is None:
+        for i in range(1, max_out + 1):
+            for sgn in (1, -1):
+                fz = f_start + sgn * i * step
+                if read(fz)[1] >= 6:
+                    f0 = fz
+                    break
+            if f0 is not None:
+                break
+    if f0 is None:
+        go(f_start, "focus back to start")
+        return {"focus": f_start, "frames": len(seen), "found": False}
+    if seen[f0][1] >= strong_snr:
+        go(f0, "focus")
+        return {"focus": f0, "frames": len(seen), "found": True, "bracket": False, "snr": seen[f0][1]}
+    for d in (-step, -step / 2, step / 2, step):
+        read(f0 + d)
+    best = f0
+    for _ in range(2):
+        pts = sorted((fz, v[0]) for fz, v in seen.items() if v[1] >= 6)
+        if len(pts) < 3:
+            break
+        z = np.array([q[0] for q in pts])
+        y = np.array([q[1] for q in pts])
+        c = np.polyfit(z - f0, y, 2)
+        if c[0] >= 0:
+            best = float(z[int(np.argmax(y))])
+            break
+        vert = f0 - c[1] / (2 * c[0])
+        if z.min() <= vert <= z.max():
+            best = float(vert)
+            break
+        read(z.max() + step if vert > z.max() else z.min() - step)
+        best = float(z[int(np.argmax(y))])
+    go(best, "focus at vertex")
+    return {"focus": best, "frames": len(seen), "found": True, "bracket": True}
+
+
+# ---- um-mems-pitch -------------------------------------------------------------------------------------------------
+
+def _band_rows(img: np.ndarray, phi: float, period_px: float) -> slice:
+    """Rows of the overlap band: the longest run of 16-row blocks at the maximum edge density (strategy step 3)."""
+    h = img.shape[0]
+    counts = []
+    for r0 in range(0, h - 15, 16):
+        f = opm.sheared_profile(img[r0:r0 + 16], phi)
+        e = opm.dog_edges(f, 1.0, rel=0.3, min_sep=3)
+        counts.append(len(e.x))
+    counts = np.array(counts, float)
+    # Reference = 75th percentile, not the maximum: one noisy block with extra edges set the bar on fake seeds 6
+    # and 8 and left a 12-24 row band.
+    ref = float(np.percentile(counts, 75))
+    if ref <= 0:
+        return slice(0, h)
+    on = counts >= 0.85 * ref
+    best, cur, start, best_start = 0, 0, 0, 0
+    for i, v in enumerate(on):
+        if v:
+            if cur == 0:
+                start = i
+            cur += 1
+            if cur > best:
+                best, best_start = cur, start
+        else:
+            cur = 0
+    lo, hi = best_start * 16, (best_start + best) * 16
+    trim = min(8, (hi - lo) // 8)
+    if hi - lo - 2 * trim < 100:  # strategy: the band must hold >= 100 rows; else use every row
+        return slice(0, h)
+    return slice(lo + trim, hi - trim)
+
+
+def _texture_box(img: np.ndarray) -> tuple[slice, slice] | None:
+    """Bounding box of the largest region with dense vertical edges (the comb), from smoothed |d/dx|.
+
+    Locate can leave the comb 100-150 um off centre (fake seeds 1-9, main's locate), so at a 200 um view the comb
+    fills a corner. Averaging rows and columns over the empty part buries the comb's edges.
+    """
+    from scipy import ndimage
+
+    a = ndimage.gaussian_filter(opm.as_float(img), 1.0)
+    e = ndimage.gaussian_filter(np.abs(np.diff(a, axis=1, append=a[:, -1:])), 12)
+    hi = float(np.percentile(e, 99))
+    lo = float(np.median(e))
+    if hi <= 2 * lo:
+        return None
+    m = e > lo + 0.3 * (hi - lo)
+    lab, n = ndimage.label(m)
+    if n == 0:
+        return None
+    sizes = ndimage.sum(m, lab, range(1, n + 1))
+    k = int(np.argmax(sizes)) + 1
+    sl = ndimage.find_objects(lab)[k - 1]
+    return sl[0], sl[1]
+
+
+def _centre_on_box(inst: Instrument, box: tuple[slice, slice], ro: dict, what: str) -> bool:
+    """Move the stage so the box centre sits at the frame centre (srot = rot = tilt = 0 only)."""
+    ctl = _controls(inst)
+    if not all(abs(float(ctl.get(k, 0.0))) < 1e-6 for k in ("srot", "rot", "tilt")):
+        return False
+    p = _pixel(ro)
+    u = (box[1].start + box[1].stop) / 2
+    v = (box[0].start + box[0].stop) / 2
+    if abs(u - 511.5) < 0.1 * 1024 and abs(v - 383.5) < 0.1 * 768:
+        return False
+    _set(inst, what, stageX=float(ctl["stageX"]) - (u - 511.5) * p, stageY=float(ctl["stageY"]) - (v - 383.5) * p)
+    return True
+
+
+def _mems_pitch_frame(img: np.ndarray, pixel: float) -> dict:
+    a = opm.as_float(img)
+    box = _texture_box(a)
+    if box is not None and (box[1].stop - box[1].start) >= 200 and (box[0].stop - box[0].start) >= 100:
+        a = a[box]
+    phi, snr = opm.line_angle(a, 6, 400)
+    pc0 = opm.harmonic_period(np.stack([opm.sheared_profile(a[r:r + 32], phi)
+                                        for r in range(0, a.shape[0] - 31, 32)]), 8, 500)
+    if pc0 is None:
+        return {"ok": False, "why": "no period"}
+    phi = opm.refine_angle(a, phi, pc0.period)
+    band = _band_rows(a, phi, pc0.period)
+    f = opm.sheared_profile(a, phi, band, reducer=np.median)
+    stack = np.stack([opm.sheared_profile(a[r:r + 16], phi) for r in range(band.start, band.stop - 15, 16)])
+    pc = opm.harmonic_period(stack, 8, 500) or pc0
+    edges = opm.dog_edges(f, 1.5, rel=0.25, min_sep=3)
+    # drop edges within 2 % of the frame border
+    keep = (edges.x > 0.02 * len(f)) & (edges.x < 0.98 * len(f))
+    x, s = edges.x[keep], edges.sign[keep]
+    if len(x) < 8:
+        return {"ok": False, "why": f"{len(x)} edges"}
+    interval = float(np.median(np.diff(x)))
+    per_p = pc.period / interval
+    # P = edge to 4th edge. If the strongest repeat holds only 2 edges (symmetric comb), the motif is 2 of them.
+    P0 = pc.period if per_p > 3 else 2 * pc.period
+    fit = opm.comb_fit(x, s, P0, max_types=4)
+    if fit is None:
+        return {"ok": False, "why": "comb fit failed"}
+    acf = opm._acf(f)
+    p_acf = opm._acf_peak(acf, fit.period, 0.2)
+    cos = math.cos(phi)
+    diffs = np.diff(x)
+    motif = {m: float(np.median(np.abs(diffs[:-m] - diffs[m:]))) if len(diffs) > m else math.inf for m in range(2, 7)}
+    return {"ok": True, "P_px": fit.period * cos, "P_acf_px": p_acf * cos, "se_px": fit.se, "rms_px": fit.rms,
+            "per_type_px": [p * cos for p in fit.per_type], "n_edges": fit.n_edges, "n_types": fit.n_types,
+            "phi_deg": math.degrees(phi), "angle_snr": snr, "band_rows": band.stop - band.start,
+            "interval_px": interval, "min_interval_px": float(np.min(diffs)), "motif": motif,
+            "periods_in_view": len(f) / fit.period, "edges_per_period": fit.period / interval,
+            "doubt": pc.doubt, "pixel": pixel}
+
+
+def solve_mems_pitch(inst: Instrument) -> Result:
+    g = Gates()
+    hfw = 200e-6
+    _set(inst, "full-comb view", mag=0.127 / hfw, res=RES, dwell=2e-6)
+    img, ro = _frame(inst, "comb check frame")
+    box = _texture_box(img)
+    if box is not None and _centre_on_box(inst, box, ro, "centre the comb"):
+        img, ro = _frame(inst, "centred comb frame")
+    img, ro = _upright(inst, img, ro, 6, 400)
+    m = _mems_pitch_frame(img, _pixel(ro))
+    if m.get("ok"):
+        # hfw: >= 8 periods, narrowest interval >= 8 px (strategy G4); else keep 200 um
+        P_m = m["P_px"] * _pixel(ro)
+        min_int_m = m["min_interval_px"] * _pixel(ro)
+        # largest view (<= 200 um) whose narrowest interval is still >= 8 px, but never fewer than 8 periods
+        want = max(min(200e-6, min_int_m * 1024 / 8), 8.8 * P_m)
+        if abs(want / hfw - 1) > 0.15:
+            hfw = want
+            _set(inst, "measurement view", mag=0.127 / hfw)
+            img, ro = _frame(inst, "frame A")
+            m = _mems_pitch_frame(img, _pixel(ro))
+    frames = [m]
+    img_b, ro_b = _frame(inst, "frame B")
+    frames.append(_mems_pitch_frame(img_b, _pixel(ro_b)))
+    good = [f for f in frames if f.get("ok")]
+    if not good:
+        return Result({}, 0.0, "no comb edges found", debug={"frames": frames})
+    vals = [f["P_px"] * f["pixel"] for f in good]
+    value = float(np.mean(vals))
+    f0 = good[0]
+    tol = 0.01
+    g.check("G3 motif", f0["motif"].get(4, math.inf) <= 1.5 and 3.3 <= f0["edges_per_period"] <= 4.7)
+    g.check("G4 sampling", f0["periods_in_view"] >= 8 and f0["min_interval_px"] >= 8)
+    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
+    g.check("G7 precision", f0["se_px"] / f0["P_px"] <= tol / 4 and f0["rms_px"] <= 0.5 * 2)
+    g.check("G8 acf", abs(f0["P_acf_px"] - f0["P_px"]) / f0["P_px"] <= tol / 3)
+    g.check("G9 plausible", 4e-6 < value < 6e-5)
+    why = (f"comb fit over {f0['n_edges']} edges ({f0['periods_in_view']:.1f} periods, hfw {hfw * 1e6:.0f} um); "
+           f"gates failed: {g.failed() or 'none'}")
+    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "gates": g.passed})
+
+
+# ---- um-pic-grating-pitch ------------------------------------------------------------------------------------------
+
+def _toothed_span(f: np.ndarray, p: float) -> slice:
+    """Largest run of columns whose local periodic energy is >= 30 % of the maximum."""
+    from scipy import ndimage
+
+    g = f - ndimage.uniform_filter1d(f, max(round(p), 3))
+    env = ndimage.gaussian_filter1d(g * g, 2 * p)
+    on = env >= 0.3 * env.max()
+    best, cur, start, bs = 0, 0, 0, 0
+    for i, v in enumerate(on):
+        if v:
+            start = i if cur == 0 else start
+            cur += 1
+            if cur > best:
+                best, bs = cur, start
+        else:
+            cur = 0
+    return slice(bs, bs + best)
+
+
+def _grating_frame(img: np.ndarray, pixel: float, min_px: float, max_px: float) -> dict:
+    a = opm.as_float(img)
+    phi, snr = opm.line_angle(a, min_px, max_px)
+    stack0 = np.stack([opm.sheared_profile(a[r:r + 48], phi) for r in range(0, a.shape[0] - 47, 48)])
+    pc0 = opm.harmonic_period(stack0, min_px, max_px)
+    if pc0 is None:
+        return {"ok": False, "why": "no period"}
+    phi = opm.refine_angle(a, phi, pc0.period)
+    stack = np.stack([opm.sheared_profile(a[r:r + 48], phi) for r in range(0, a.shape[0] - 47, 48)])
+    # keep row bands with energy (toothed region), at least half of them
+    e = np.array([np.var(s - np.convolve(s, np.ones(9) / 9, "same")) for s in stack])
+    rows_ok = e >= 0.3 * e.max()
+    stack = stack[rows_ok]
+    f_full = stack.mean(axis=0)
+    span = _toothed_span(f_full, pc0.period)
+    if span.stop - span.start < 4 * pc0.period:
+        span = slice(0, len(f_full))
+    pc = opm.harmonic_period(stack[:, span], min_px, max_px) or pc0
+    f = f_full[span]
+    edges = opm.dog_edges(f, max(1.5, pc.period / 40), rel=0.4, min_sep=max(3.0, pc.period / 10))
+    fit = opm.comb_fit(edges.x, edges.sign, pc.period, max_types=4)
+    p_four = opm.fourier_period(f, fit.period if fit else pc.period)
+    cos = math.cos(phi)
+    if fit is None:
+        return {"ok": False, "why": "comb fit failed", "P2_px": p_four * cos}
+    half = len(f) // 2
+    chirp = (opm.fourier_period(f[:half], p_four, span=0.05), opm.fourier_period(f[half:], p_four, span=0.05))
+    return {"ok": True, "P1_px": fit.period * cos, "P2_px": p_four * cos, "se_px": fit.se, "rms_px": fit.rms,
+            "m": pc.m, "gains": pc.gains, "doubt": pc.doubt, "phi_deg": math.degrees(phi), "snr": snr,
+            "n_edges": fit.n_edges, "periods": len(f) / fit.period, "chirp": abs(chirp[0] / chirp[1] - 1),
+            "pixel": pixel}
+
+
+def solve_grating_pitch(inst: Instrument) -> Result:
+    g = Gates()
+    hfw = 15e-6
+    _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
+    pix = hfw / 1024
+    min_px, max_px = 0.26e-6 / pix, 3.1e-6 / pix  # strategy: period 0.26-3.1 um
+    min_px = max(min_px, 6.0)
+    foc = focus_ladder(inst, min_px, max_px)
+    img, ro = _frame(inst, "upright check")
+    img, ro = _upright(inst, img, ro, min_px, max_px)
+    _set(inst, "measurement dwell", dwell=MEASURE_DWELL)
+    frames = []
+    for name in ("frame A", "frame B"):
+        im, r = _frame(inst, name)
+        frames.append(_grating_frame(im, _pixel(r), min_px, max_px))
+    good = [f for f in frames if f.get("ok")]
+    if not good:
+        fb = [f["P2_px"] * f.get("pixel", pix) for f in frames if "P2_px" in f]
+        if not fb:
+            return Result({}, 0.0, "no grating period found", debug={"frames": frames, "focus": foc})
+        return Result({"value": float(np.mean(fb))}, 0.1, "Fourier period only (edges failed)",
+                      debug={"frames": frames})
+    vals = [f["P1_px"] * f["pixel"] for f in good]
+    value = float(np.mean(vals))
+    f0 = good[0]
+    tol = 0.01
+    g.check("G4 sampling", f0["P1_px"] >= 20 and f0["periods"] >= 8)
+    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4
+            and len({f["m"] for f in good}) == 1)
+    g.check("G7 precision", f0["se_px"] / f0["P1_px"] <= tol / 4)
+    g.check("G8 fourier", abs(f0["P2_px"] - f0["P1_px"]) / f0["P1_px"] <= tol / 3)
+    g.check("harmonic doubt", not f0["doubt"])
+    g.check("chirp", f0["chirp"] <= 0.003)
+    g.check("G9 plausible", 0.26e-6 <= value <= 3.1e-6)
+    why = (f"grating comb fit on {f0['n_edges']} edges, m={f0['m']} (anti-harmonic), {f0['periods']:.0f} periods; "
+           f"gates failed: {g.failed() or 'none'}")
+    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "focus": foc, "gates": g.passed})
+
+
+# ---- um-lens-period ------------------------------------------------------------------------------------------------
+
+def solve_lens_period(inst: Instrument) -> Result:
+    g = Gates()
+    hfw = 15e-6
+    _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
+    pix = hfw / 1024
+    min_px, max_px = max(0.135e-6 / pix, 5.0), 1.4e-6 / pix  # plausibility band 0.135-1.4 um
+    foc = focus_ladder(inst, min_px, max_px)
+    _set(inst, "measurement dwell", dwell=1e-6)
+    frames, lats = [], []
+    for name in ("frame A", "frame B"):
+        im, r = _frame(inst, name)
+        lat = measure_lattice(im, min_px, max_px)
+        p = _pixel(r)
+        lats.append((lat, p))
+        frames.append(None if lat is None else {"a_x": lat.a_x * p, "a_y": lat.a_y * p, "comb_x": lat.comb_x * p,
+                                                "comb_y": lat.comb_y * p, "snr": lat.snr,
+                                                "ortho_err_deg": lat.ortho_err_deg, "diag_ok": lat.diag_ok,
+                                                "subharmonic": lat.subharmonic, "notes": lat.notes})
+    good = [f for f in frames if f]
+    if not good:
+        return Result({}, 0.0, "no lattice found", debug={"focus": foc})
+    ax = float(np.mean([f["a_x"] for f in good]))
+    ay = float(np.mean([f["a_y"] for f in good]))
+    a = (ax + ay) / 2
+    tol = 0.015
+    iso = abs(ax - ay) / a <= tol / 3
+    value = a if iso else ax
+    f0 = good[0]
+    g.check("G3 square", abs(f0["ortho_err_deg"]) <= 1.5 and f0["diag_ok"])
+    g.check("G3b no sub-harmonic", not f0["subharmonic"])
+    g.check("G6 A/B", len(good) == 2 and abs(good[0]["a_x"] - good[1]["a_x"]) / a <= 0.002)
+    g.check("G8 isotropy", iso)
+    cb = np.nanmean([f0["comb_x"], f0["comb_y"]])
+    g.check("G8 comb", math.isfinite(cb) and abs(cb - a) / a <= tol / 3)
+    g.check("G9 plausible", 0.135e-6 <= value <= 1.4e-6)
+    why = (f"square lattice a_x={ax * 1e9:.2f} nm a_y={ay * 1e9:.2f} nm (ML frequency); "
+           f"gates failed: {g.failed() or 'none'}")
+    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "focus": foc, "gates": g.passed})
+
+
+# ---- um-lens-diameter ----------------------------------------------------------------------------------------------
+
+def solve_lens_diameter(inst: Instrument) -> Result:
+    g = Gates()
+    hfw0 = 1.0e-3
+    _set(inst, "wide view", mag=0.127 / hfw0, res=RES, dwell=1e-6)
+    img, ro = _frame(inst, "coarse lens frame")
+    p0 = _pixel(ro)
+    c = discmod.coarse_disc(img)
+    if c is None:
+        return Result({}, 0.0, "no disc in the 1 mm view")
+    cd = discmod.measure_disc(img, c) or c
+    D0 = 2 * cd.r * p0
+    # whole lens in frame with margin: hfw = 1.7 D, and the frame height (0.75 hfw) must hold D with 5 % margin
+    hfw = max(1.7 * D0, D0 / 0.75 * 1.1)
+    # recentre on the lens (stage moves at srot = rot = tilt = 0 only; otherwise trust the centre we are at)
+    ctl = _controls(inst)
+    moved = False
+    if all(abs(float(ctl.get(k, 0.0))) < 1e-6 for k in ("srot", "rot", "tilt")):
+        dx = -(cd.x - 511.5) * p0
+        dy = -(cd.y - 383.5) * p0
+        _set(inst, "lens view", stageX=float(ctl["stageX"]) + dx, stageY=float(ctl["stageY"]) + dy,
+             mag=0.127 / hfw, dwell=1.5e-6)
+        moved = True
+    else:
+        _set(inst, "lens view", mag=0.127 / hfw, dwell=1.5e-6)
+    vals, frames = [], []
+    for name in ("frame A", "frame B"):
+        im, r = _frame(inst, name)
+        p = _pixel(r)
+        d = discmod.measure_disc(im)
+        if d is None or not math.isfinite(d.r):
+            frames.append(None)
+            continue
+        vals.append(2 * d.r * p)
+        frames.append({"D": 2 * d.r * p, "D_prof": 2 * d.r_prof * p, "rms_um": d.rms * p * 1e6, "rays": d.rays,
+                       "gap_deg": d.gap_deg, "sigma_px": d.sigma_px, "notes": d.notes, "pixel": p})
+    if not vals:
+        return Result({"value": D0}, 0.1, "fine fit failed: coarse 1 mm-view diameter", debug={"D0": D0})
+    value = float(np.mean(vals)) if len(vals) < 2 or abs(vals[0] - vals[1]) / np.mean(vals) <= 0.0025 \
+        else float(np.median(vals))
+    f0 = next(f for f in frames if f)
+    tol = 0.01
+    g.check("G4 rays", f0["rays"] >= 600 * 0.5 and f0["gap_deg"] <= 30)
+    g.check("G5 sharp", f0["sigma_px"] <= 2.5)
+    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= 0.0025)
+    g.check("G7 rim rms", f0["rms_um"] <= max(0.45, 0.6 * f0["pixel"] * 1e6))
+    g.check("G8 profile", math.isfinite(f0["D_prof"]) and abs(f0["D_prof"] - f0["D"]) / f0["D"] <= tol / 3)
+    g.check("G8 coarse", abs(D0 - value) / value <= 0.02)
+    why = (f"circle fit to {f0['rays']} rim rays (erf with inside slope), hfw {hfw * 1e6:.0f} um, moved={moved}; "
+           f"gates failed: {g.failed() or 'none'}")
+    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "D0": D0, "gates": g.passed})
+
+
+SOLVERS = {
+    "um-mems-pitch": solve_mems_pitch,
+    "um-pic-grating-pitch": solve_grating_pitch,
+    "um-lens-period": solve_lens_period,
+    "um-lens-diameter": solve_lens_diameter,
+}
+
+
+def solve(inst: Instrument, briefing: Briefing) -> Result:
+    spec = spec_for(briefing)
+    fn = SOLVERS.get(spec.challenge_id)
+    if fn is None:
+        res = Result({}, 0.0, f"{spec.challenge_id}: not built yet on this branch (strategy written, no code)")
+    else:
+        try:
+            res = fn(inst)
+        except Exception as e:  # noqa: BLE001 - one analysis bug must not cost the run; the orchestrator submits
+            res = Result({}, 0.0, f"{spec.challenge_id}: measure failed ({type(e).__name__}: {e})")
+    trace.result("measure", res)
+    return res
