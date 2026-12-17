@@ -17,6 +17,7 @@ from scipy import ndimage
 from microscopy.instrument.scene import Layer, Scene, world_to_stage
 
 BG, FG = 0.25, 0.65
+RIM = 0.6  # rim brightness on top of a feature, relative to the feature (inner side of each edge)
 COARSE_PIXEL = 1.0e-6
 COARSE_HALF = 0.7e-3  # coarse layer covers +/- this (stage range is +/- 0.6 mm)
 
@@ -125,9 +126,13 @@ def _pattern(cid: str, rng: np.random.Generator) -> tuple[np.ndarray, float, flo
 
 
 def _edge_glow(img: np.ndarray) -> np.ndarray:
-    """SEM edge effect: brighter at edges."""
+    """SEM edge effect: a bright rim just INSIDE each feature's edge, as on live frames (measure/comb.py takes the
+    rim's outer side as the edge). Nothing is added outside a feature, so the drawn outline stays where the truth is.
+    The old version added the glow everywhere and clipped at 1, so it only showed outside and widened every feature
+    by about one layer pixel: +8 to +10 % on widths, diameters and duty, -9 % on gaps.
+    """
     g = ndimage.gaussian_gradient_magnitude(img, 1.0)
-    return np.clip(img + 0.6 * g / (g.max() + 1e-9), 0, 1)
+    return img * (1.0 + RIM * g / (g.max() + 1e-9))
 
 
 def synthetic_scene(challenge_id: str, seed: int) -> Scene:
