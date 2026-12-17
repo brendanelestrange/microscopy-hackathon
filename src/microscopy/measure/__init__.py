@@ -1,6 +1,6 @@
 """Measure: one value in SI units, built from strategy/PLAYBOOK.md and strategy/challenges/*.md.
 
-Implemented (build-order packages 1-5 in strategy/README.md):
+Implemented (all build-order packages, 1-11, in strategy/README.md):
     um-mems-pitch         4-edge comb fit over the whole comb in view         (strategy um-mems-pitch.md)
     um-pic-grating-pitch  anti-harmonic period + comb fit + Fourier check     (strategy um-pic-grating-pitch.md)
     um-lens-period        2-D lattice basis, ML frequency + projection comb   (strategy um-lens-period.md)
