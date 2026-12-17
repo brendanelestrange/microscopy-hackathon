@@ -38,7 +38,13 @@ from microscopy.types import Briefing, Result
 
 CASSETTE_DIR = Path(__file__).with_name("cassettes")
 WRITE_BUDGET = 180
-DEADLINE_MARGIN_S = 30.0  # stop asking Claude this long before SUBMIT_DEADLINE_S
+DEADLINE_MARGIN_S = 30.0
+MIN_WRITES_LEFT = 10  # stop calling Claude below this: the submit itself is a write
+WARN_TURNS_LEFT = 6  # tell Claude to propose when this few turns remain...
+WARN_WRITES_LEFT = 45  # ...or this few actions (a scripted measure takes ~20-40)
+# Worst-case actions per heavy tool, from the live scored traces of 2026-12-17 (max seen, rounded up).
+TOOL_WRITES = {"refocus": 70, "run_stage/align": 30, "run_stage/locate": 20, "run_stage/measure": 20,
+               "autofocus": 15, "align_column": 15, "measure_feature": 15}  # stop asking Claude this long before SUBMIT_DEADLINE_S
 SETTABLE = {"focus", "stigX", "stigY", "mag", "srot", "rot", "tilt", "res", "dwell", "contrast", "brightness",
             "gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY", "spot", "detector"}
 
@@ -113,13 +119,19 @@ class Tools:
     def __init__(self, inst: Instrument, briefing: Briefing, ask: Callable[[str], str] | None):
         self.inst, self.briefing, self.ask = inst, briefing, ask
         self.spec = challenges.spec_for(briefing)
-        self.measurements: list[float] = []
+        self.measurements: list[float] = []  # accepted only: solver answers and measure_feature good=true
+        self.rejected: list[float] = []  # finite but flagged good=false: never submitted
         self.proposal: dict | None = None
 
     def call(self, name: str, args: dict) -> list[dict] | str:
         fn = getattr(self, f"t_{name}", None)
         if fn is None or not isinstance(args, dict):
             raise ValueError(f"unknown tool or bad input: {name}")
+        key = f"{name}/{args.get('name')}" if name == "run_stage" else name
+        need = TOOL_WRITES.get(key, 0)
+        left = WRITE_BUDGET - self.inst.ledger.writes
+        if need and left - need < MIN_WRITES_LEFT:  # live um-lens-period: refocus ran past the 180-action budget
+            raise ValueError(f"{key} needs up to {need} actions but only {left} are left: call propose_submit now")
         return fn(**args)
 
     def t_get_state(self) -> str:
@@ -177,8 +189,13 @@ class Tools:
         img, ro = self.inst.acquire()
         m = measure.measure_feature(img, ro, self.spec)
         if math.isfinite(m.value):
-            self.measurements.append(m.value)
-        return json.dumps(m.to_dict(), default=str)
+            # good=false values on live frames were streak widths (~4e-7 m on three challenges): never accept them
+            (self.measurements if (m.details or {}).get("good") else self.rejected).append(m.value)
+        out = m.to_dict()
+        if math.isfinite(m.value) and not (m.details or {}).get("good"):
+            out["accepted"] = False
+            out["note"] = "good=false: rejected, cannot be submitted. Fix the view or use run_stage('measure')."
+        return json.dumps(out, default=str)
 
     def t_ask_human(self, question: str) -> str:
         trace.emit("agent", "approval_request", params={"question": question}, why=question)
@@ -189,12 +206,13 @@ class Tools:
 
     def t_propose_submit(self, value: float | None, confidence: float, why: str) -> str:
         if not self.measurements:
-            raise ValueError("no tool measurement yet: call measure_feature or run_stage('measure') first")
+            raise ValueError("no accepted measurement yet (good=false values are rejected): call run_stage('measure') "
+                             "or measure_feature on a clean view first")
         last = self.measurements[-1]
         if value is None:
             value = last
         elif not any(abs(value - m) <= 0.1 * abs(m) for m in self.measurements):
-            raise ValueError(f"value {value} is not within 10 % of any tool measurement {self.measurements}")
+            raise ValueError(f"value {value} is not within 10 % of any accepted measurement {self.measurements}")
         self.proposal = {"value": float(value), "confidence": float(min(max(confidence, 0.0), 1.0)), "why": why}
         return "proposal recorded; the run ends now"
 
@@ -222,10 +240,25 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
     messages: list[dict] = [{"role": "user", "content": task}]
     stop_reason = "max_turns"
     tokens = {"input": 0, "output": 0, "cache_read": 0}
+    warned = False
     for turn in range(config.LLM_MAX_TURNS):
         if elapsed_s(inst) > config.SUBMIT_DEADLINE_S - DEADLINE_MARGIN_S:
             stop_reason = "deadline"
             break
+        writes_left = WRITE_BUDGET - inst.ledger.writes
+        if writes_left < MIN_WRITES_LEFT:  # live run um-pic-grating-pitch lost its submit to the 180-action budget
+            stop_reason = "write_budget"
+            break
+        turns_left = config.LLM_MAX_TURNS - turn
+        if not warned and (turns_left <= WARN_TURNS_LEFT or writes_left <= WARN_WRITES_LEFT) and messages[-1]["role"] == "user":
+            note = (f"Budget nearly spent: {turns_left} turns and {writes_left} actions left. Stop exploring. Call "
+                    f"propose_submit now with your best accepted measurement {tools.measurements[-3:]}, or run_stage('measure') once if there is none.")
+            if isinstance(messages[-1]["content"], list):
+                messages[-1]["content"].append({"type": "text", "text": note})
+            else:
+                messages[-1]["content"] += "\n\n" + note
+            trace.emit("agent", "budget_warning", params={"turns_left": turns_left, "writes_left": writes_left}, why=note)
+            warned = True
         try:
             resp = llm.create(system=system, tools=TOOLS, messages=messages)
         except Exception as e:  # noqa: BLE001 - API down must not lose the run: fall back
@@ -275,10 +308,13 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
     elif tools.proposal is None:  # fallback 2: always end with an answer
         why = f"agent stopped ({stop_reason}) without a proposal: scripted measure fallback"
         trace.emit("agent", "fallback", why=why)
-        try:
-            res = measure.solve(inst, briefing)
-        except Exception as e:  # noqa: BLE001 - a broken stage must not lose the run
-            res = Result({}, 0.0, f"measure raised {type(e).__name__}: {e}")
+        if WRITE_BUDGET - inst.ledger.writes < MIN_WRITES_LEFT:  # no room for the solver: keep the submit
+            res = Result({}, 0.0, "no actions left for the scripted measure")
+        else:
+            try:
+                res = measure.solve(inst, briefing)
+            except Exception as e:  # noqa: BLE001 - a broken stage must not lose the run
+                res = Result({}, 0.0, f"measure raised {type(e).__name__}: {e}")
         if not valid_answer(briefing.kind, res.answer):
             res = fallback_result(briefing, res)
         final = Result(res.answer, 0.0, f"{why}; {res.why}", debug={"fallback": True})

@@ -90,8 +90,8 @@ LIVE_S_PER_REQUEST = 1.5
 
 # ---- Claude agent (orchestrator/agent.py) --------------------------------
 LLM_MODEL = "claude-opus-5-5"
-LLM_EFFORT = "low"  # low | medium | high | xhigh | max. Wall clock counts: start low.
-LLM_FAST = False  # speed="fast": ~2.5x output speed at 2x price. A/B it in the harness.
+LLM_EFFORT = "high"  # low | medium | high | xhigh | max. Team choice for the scored runs.
+LLM_FAST = True  # speed="fast": ~2.5x output speed at 2x price; wall clock counts in the score.
 LLM_MAX_TURNS = 40  # hard stop on agent loop iterations per run
 LLM_MAX_TOKENS = 16000
 LLM_IMAGE_MAX_PX = 512  # downscale frames before sending to Claude (tokens = latency)

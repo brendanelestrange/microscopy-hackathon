@@ -83,7 +83,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--no-challenge-start", action="store_true", help="sandbox: skip start controls + misalign")
     p.add_argument("--live", action="store_true", help="SCORED run: starts the challenge clock")
     p.add_argument("--i-mean-it", action="store_true", help="required together with --live")
-    p.add_argument("--mode", choices=("scripted", "agent"), default="scripted")
+    p.add_argument("--mode", choices=("scripted", "agent"), default="agent")
     p.add_argument("--effort", choices=("low", "medium", "high", "xhigh", "max"), default=config.LLM_EFFORT)
     p.add_argument("--fast", action="store_true", default=config.LLM_FAST, help="agent: speed=fast (2x price)")
     p.add_argument("--record-cassette", help="agent: save Claude responses to this JSON")
