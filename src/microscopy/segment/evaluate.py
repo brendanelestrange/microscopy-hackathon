@@ -18,7 +18,7 @@ from PIL import Image
 
 from microscopy.segment.crops import LEVELS
 from microscopy.segment.geometry import overlay
-from microscopy.segment.train import Frames, best_device, build_model, forward, label
+from microscopy.segment.train import Frames, best_device, forward, from_checkpoint, label
 
 
 def iou(c: np.ndarray) -> np.ndarray:
@@ -73,9 +73,7 @@ def main(argv=None) -> int:
     assert all(s % 5 for s in a.seeds), "holdout seeds must never be used here"
     ck = torch.load(a.checkpoint, map_location="cpu", weights_only=True)
     per = ck.get("specimens") or {"soimems": ck["classes"]}  # the trial model was made before there were several
-    model = build_model(len(ck["classes"]), a.device, freeze_encoder=True)
-    model.load_state_dict(ck["model"])
-    model.eval()
+    model = from_checkpoint(ck, a.device)
     stem = "test_" + "_".join(map(str, a.seeds))
     out = {"checkpoint": str(a.checkpoint), "step": ck["step"], "seeds": a.seeds, "frames_per_specimen": a.frames, "specimens": {}}
     for sp in a.specimen or per:
