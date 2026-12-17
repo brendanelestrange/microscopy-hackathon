@@ -25,10 +25,11 @@ from microscopy import challenges, config
 from microscopy.dashboard import data
 from microscopy.dashboard.data import list_traces, load, state_at
 
-st.set_page_config(page_title="SEM agent", layout="wide")
+st.set_page_config(page_title="SEM measurement agent", layout="wide")
 ss = st.session_state
 LOG_DIR = config.RUNS_DIR / ".dashboard"  # stdout/stderr of runs started here (runs/ is git-ignored)
 VIEWS = ("Run", "History", "Learn")
+LIVE_REFRESH_S = 1.0  # TASK.md: the live view refreshes at least once a second
 
 # Widget state can only be changed before the widget is drawn, so callbacks and fragments leave requests here.
 for key in ("trace", "live", "view"):
@@ -130,19 +131,18 @@ with st.sidebar:
     mode = st.radio("4 · Who drives", data.MODES, horizontal=True, help=data.GLOSSARY["Scripted / agent"],
                     format_func={"scripted": "fixed script", "agent": "AI agent"}.get)
     busy_reason = data.run_blocked(source, busy(), sandbox_busy())
-    a, b = st.columns(2)
-    if a.button("Run", type="primary", use_container_width=True, disabled=busy_reason is not None,
-                help=busy_reason or "One dry run on this seed. The answer is never submitted."):
+    if st.button("Start run", type="primary", use_container_width=True, disabled=busy_reason is not None,
+                 help=busy_reason or "One dry run on this seed. The answer is never submitted."):
         start_run(challenge, int(seed), source, mode)
         st.rerun()
     test_seeds = data.test_seeds(int(seed))
-    if b.button("Test ×4", use_container_width=True, disabled=busy_reason is not None,
-                help=busy_reason or f"Test on 4 samples: run on seeds {', '.join(map(str, test_seeds))} one "
-                                    "after another, then see the results in History."):
+    if st.button("Test on 4 samples", use_container_width=True, disabled=busy_reason is not None,
+                 help=busy_reason or f"Runs seeds {', '.join(map(str, test_seeds))} one after another, then "
+                                     "shows the results in History."):
         start_test(challenge, int(seed), source, mode)
         st.rerun()
     if busy_reason:
-        st.caption(f"Disabled: {busy_reason}.")
+        st.caption(f"Both buttons wait: {busy_reason}.")
     st.caption("Always a dry run: this page cannot start a scored challenge or submit an answer.")
 
     @st.fragment(run_every=1.0 if busy() else None)
@@ -157,7 +157,7 @@ with st.sidebar:
         step = f"test run {job['of'][0]} of {job['of'][1]} · " if job["of"] else ""
         label = f"{step}{job['challenge']} · seed {job['seed']} · {job['source']} · {job['mode']}"
         if running:
-            st.info(f"running… {time.time() - job['since']:.0f} s\n\n{label}")
+            st.info(f"Running, {time.time() - job['since']:.0f} s so far\n\n{label}")
             return
         ok = job["proc"].returncode == 0 and job["trace"] is not None
         if job.get("shown_done") is not True:
@@ -170,11 +170,13 @@ with st.sidebar:
                 ss.queue = []  # a failed run ends the test
             st.rerun()  # re-enable Run, or follow the next test run
         if ok:
-            st.success(f"done\n\n{label}" + ("\n\nTest finished: see **History**." if job["of"] and
-                                             job["of"][0] == job["of"][1] else ""))
+            st.success(f"Finished\n\n{label}" + ("\n\nAll 4 runs finished: the results are in **History**."
+                                                  if job["of"] and job["of"][0] == job["of"][1] else ""))
         else:
-            st.error(f"failed (exit code {job['proc'].returncode})\n\n{label}")
-            st.code(tail(job["err"]) or tail(job["out"]) or "(no output)", language=None)
+            st.error(f"The run stopped with an error (exit code {job['proc'].returncode})\n\n{label}\n\n"
+                     "The virtual SEM and the AI agent need keys in `.env`. Without them, use *simulated* and "
+                     "*fixed script*. The program's last lines are below.")
+            st.code(tail(job["err"]) or tail(job["out"]) or "(the program printed nothing)", language=None)
 
     job_status()
 
@@ -211,11 +213,11 @@ def how_it_works() -> None:
         "to measure one feature on a sample (a width, a spacing, a diameter ...) and report it in metres, "
         "starting from a badly misaligned microscope with the feature out of view.\n\n"
         "**Try it**\n"
-        "1. In the sidebar, pick what to measure, keep *simulated* and *fixed script*, press **Run**.\n"
+        "1. In the sidebar, pick what to measure, keep *simulated* and *fixed script*, press **Start run**.\n"
         "2. Watch the steps fill in: the image the microscope sees, what the agent is doing and why, and how "
         "sure it is.\n"
         "3. Read the answer at the top, compared with the tolerance it has to meet.\n"
-        "4. Press **Test ×4** to run the same measurement on 4 sample versions and see how well it works "
+        "4. Press **Test on 4 samples** to run the same measurement on 4 sample versions and see how well it works "
         "across samples (**History** view).\n\n"
         "Nothing here can submit an answer to the competition: every run is a dry run.")
     st.subheader("The steps of every run")
@@ -236,7 +238,7 @@ if view == "Learn":
 
 if not traces:
     if view != "Learn":
-        st.info("No runs yet. Pick what to measure in the sidebar and press **Run**. New here? Open **Learn**.")
+        st.info("No runs yet. Pick what to measure in the sidebar and press **Start run**. New here? Open **Learn**.")
     with st.sidebar:
         dark_mode_toggle(None, view)
     st.stop()
@@ -244,74 +246,71 @@ if not traces:
 with st.sidebar:
     path = st.selectbox("Run to show", traces, format_func=data.trace_label, key="trace",
                         help="Newest first. Runs you start appear here automatically.")
-    live = st.toggle("Live (follow the run as it happens)", key="live")
-    refresh_s = st.slider("Refresh every [s]", 0.5, 5.0, 1.0, disabled=not live)
+    live = st.toggle("Live (follow the run as it happens)", key="live",
+                     help="Updates every second while the run is going.")
     dark_mode_toggle(path, view)
 
 
 # ---- Run view ------------------------------------------------------------------------------------------
 def briefing_card(challenge_id: str | None) -> None:
-    with st.container(border=True):
-        if challenge_id is None:
-            st.markdown("**Task** · this run is not from a known challenge (an example or a benchmark case)")
-            return
-        sp = challenges.spec(challenge_id)
-        a, b, c = st.columns([3, 1, 1])
-        a.markdown(f"**Task: measure the {sp.feature}**  \n`{challenge_id}` · sample: {sp.specimen}"
-                   + (f"  \n_{sp.hint}_" if sp.hint else ""))
-        b.metric("quantity", sp.quantity + (" (no unit)" if sp.unit == "1" else ""))
-        c.metric("tolerance", f"± {100 * sp.tolerance:g} %", help=data.GLOSSARY["Tolerance"])
-        with st.expander("the full brief, as the competition gives it"):
-            st.write(challenges.snapshot()[challenge_id].get("brief", ""))
+    if challenge_id is None:
+        st.subheader("Example or benchmark run")
+        st.markdown("This run is not from one of the 16 challenges, so there is no task description.")
+        return
+    sp = challenges.spec(challenge_id)
+    st.subheader(f"Measure the {sp.feature}")
+    quantity = f"a {sp.quantity}, a plain number with no unit" if sp.unit == "1" else f"a {sp.quantity} in metres"
+    st.markdown(f"The answer is {quantity}. To count, it must be within **±{100 * sp.tolerance:g} %** of the "
+                "true value." + (f" Note: {sp.hint}." if sp.hint else ""))
+    st.caption(f"challenge `{challenge_id}` · sample: {sp.specimen}")
+    with st.expander("The full brief, as the competition gives it"):
+        st.write(challenges.snapshot()[challenge_id].get("brief", ""))
 
 
 def stage_bar(events: list[dict]) -> None:
     prog = data.stage_progress(events)
     parts = []
-    for s in prog.stages:
-        name = data.STAGE_INFO[s][0]
-        if s == "submit" and "submit" in prog.done:
-            name = "Answer (submitted)" if prog.submitted else "Answer ready (dry run: not sent)"
-        if s in prog.done:
-            parts.append(f":green[✓ {name}]")
-        elif s == prog.current:
-            parts.append(f":blue-background[**▶ {name}**]")
+    for s_ in prog.stages:
+        name = data.STAGE_INFO[s_][0]
+        if s_ == "submit" and "submit" in prog.done:
+            parts.append("Answer submitted (done)" if prog.submitted else "Answer ready (dry run, not sent)")
+        elif s_ in prog.done:
+            parts.append(f"{name} (done)")
+        elif s_ == prog.current:
+            parts.append(f":primary[**{name} (now)**]")
         else:
             parts.append(f":gray[{name}]")
     st.markdown("  →  ".join(parts))
     if prog.current and prog.current not in prog.done:
-        st.caption(f"Now: {data.STAGE_INFO[prog.current][1]}")
+        st.markdown(f"Now: {data.STAGE_INFO[prog.current][1]}")
 
 
 def answer_and_clock(events: list[dict], challenge_id: str | None) -> None:
     sp = challenges.spec(challenge_id) if challenge_id else None
     value, conf = data.final_answer(events)
     err = data.rel_error(value, data.truth_of(events))
-    c = st.columns([2, 1, 1, 2])
-    c[0].metric("answer", data.format_value(value, sp.unit if sp else "m") if value is not None else "pending…",
-                help="The measured value, converted from metres to the unit that reads best."
-                     + (f" To count it must be within ±{100 * sp.tolerance:g} % of the true value." if sp else ""))
-    c[1].metric("confidence", "–" if conf is None else f"{conf:.2f}", help=data.GLOSSARY["Confidence"])
+    st.metric("Answer", data.format_value(value, sp.unit if sp else "m") if value is not None else "Not yet",
+              help="The measured value, converted from metres to the unit that reads best.")
+    lines = []
+    if value is None:
+        lines.append("The agent is still working towards a value.")
     if conf is not None:
-        c[1].caption(f"{data.confidence_words(conf)} (sure enough to stop at {config.SUBMIT_CONFIDENCE:g})")
-    if err is None:
-        c[2].metric("error vs truth", "–", help="Shown when the run records the true value (simulated runs "
-                                               "only; not recorded yet).")
-    else:
-        ok = sp is not None and abs(err) <= sp.tolerance
-        c[2].metric("error vs truth", f"{100 * err:+.2f} %", "within tolerance" if ok else "outside tolerance",
-                    delta_color="normal" if ok else "inverse")
-    t, limit = data.elapsed(events), config.SUBMIT_DEADLINE_S
-    with c[3]:
-        st.markdown(f"**time used** {t:.1f} s of {limit:.0f} s",
-                    help="A real run must answer within this time; faster answers score more.")
-        st.progress(min(t / limit, 1.0))
+        lines.append(f"Confidence {conf:.2f}, {data.confidence_words(conf)}: the pipeline stops refining at "
+                     f"{config.SUBMIT_CONFIDENCE:g}.")
+    if err is not None and sp is not None:
+        inside = "within" if abs(err) <= sp.tolerance else "outside"
+        lines.append(f"Error against the true value: {100 * err:+.2f} %, {inside} the ±{100 * sp.tolerance:g} % "
+                     "tolerance.")
+    elif value is not None:
+        lines.append("Not checked against the true value: this run does not record it.")
+    lines.append(f"Time used: {data.elapsed(events):.1f} s of the {config.SUBMIT_DEADLINE_S:.0f} s limit.")
+    st.markdown(" ".join(lines))
 
 
 def confidence_chart(events: list[dict]) -> None:
     rows = data.timeline(events)
     if not rows:
-        st.caption("How sure the agent is: no judgements yet")
+        st.markdown("Confidence of each step: none reported yet. Steps report it when they finish.")
         return
     df = pd.DataFrame(rows, columns=["t", "module", "confidence"])  # plain names: Vega reads "[" as a path
     df["step"] = df["module"].map(lambda m: data.STAGE_INFO[m][0])
@@ -319,15 +318,21 @@ def confidence_chart(events: list[dict]) -> None:
     now = float(events[-1].get("t", 0.0))
     held = df.groupby("module", as_index=False).last().assign(t=now)
     df = pd.concat([df, held], ignore_index=True)
-    lines = alt.Chart(df).mark_line(point=alt.OverlayMarkDef(size=60), interpolate="step-after").encode(
+    mods = [m for m in data.STEP_STYLE if m in set(df["module"])]
+    steps = [data.STAGE_INFO[m][0] for m in mods]
+    lines = alt.Chart(df).mark_line(point=alt.OverlayMarkDef(size=70, filled=True), interpolate="step-after").encode(
         x=alt.X("t:Q", title="time since start [s]"),
         y=alt.Y("confidence:Q", title="confidence", scale=alt.Scale(domain=[0, 1])),
-        color=alt.Color("step:N", title="step"), tooltip=["t", "step", "confidence"])
+        color=alt.Color("step:N", title="step", sort=steps,
+                        scale=alt.Scale(domain=steps, range=[data.STEP_STYLE[m][0] for m in mods])),
+        shape=alt.Shape("step:N", sort=steps,
+                        scale=alt.Scale(domain=steps, range=[data.STEP_STYLE[m][1] for m in mods])),
+        tooltip=["t", "step", "confidence"])
     rule = alt.Chart(pd.DataFrame({"stop": [config.SUBMIT_CONFIDENCE]})).mark_rule(
         strokeDash=[4, 4], color="#888888").encode(y="stop:Q")  # gray reads in light and dark mode
-    st.altair_chart((lines + rule).properties(
-        height=200, title="How sure the agent is, per step (dashed: sure enough to stop refining)"),
-        use_container_width=True)
+    st.altair_chart((lines + rule).properties(height=200, title="Confidence of each step during the run"),
+                    use_container_width=True)
+    st.caption(f"Dashed line: {config.SUBMIT_CONFIDENCE:g}, the confidence at which the pipeline stops refining.")
 
 
 def label_font(size: int, text: str) -> tuple[ImageFont.ImageFont, str]:
@@ -367,7 +372,7 @@ def frame_with_scale_bar(png: Path, image_event: dict | None) -> tuple[Image.Ima
 def activity_feed(events: list[dict], n: int = 8) -> None:
     steps = data.activity(events)
     if not steps:
-        st.caption("No steps yet.")
+        st.markdown("No steps yet: the run is starting.")
         return
 
     def line(s: dict) -> str:
@@ -384,12 +389,12 @@ def activity_feed(events: list[dict], n: int = 8) -> None:
 
 def counters(s) -> None:
     led = s.ledger
-    c = st.columns(5)
-    c[0].metric("microscope commands", led.get("requests", 0), help="Requests sent to the microscope so far.")
-    c[1].metric("settings changed (max 180)", led.get("writes", 0), help=data.GLOSSARY["Settings changed"])
-    c[2].metric("images taken", led.get("images", 0))
-    c[3].metric("electron dose [C]", f"{s.dose_C:.2e}", help=data.GLOSSARY["Electron dose"])
-    c[4].metric("stage collisions", led.get("touch_alarms", 0), help=data.GLOSSARY["Stage collision"])
+    hits = led.get("touch_alarms", 0)
+    st.markdown(
+        f"So far: {led.get('requests', 0)} microscope commands, {led.get('writes', 0)} of 180 allowed settings "
+        f"changes, {led.get('images', 0)} images, electron dose {data.format_sci(s.dose_C, 'C')}, "
+        + ("no stage collisions." if not hits else f"**{hits} stage collision{'s' * (hits > 1)}** (−50 points each)."),
+        help=" ".join(data.GLOSSARY[k] for k in ("Settings changed", "Electron dose", "Stage collision")))
 
 
 def technical_details(events: list[dict], s) -> None:
@@ -427,14 +432,14 @@ def render(events: list[dict], scrub: bool) -> None:
 
     left, right = st.columns([3, 2])
     with left:
-        st.subheader("What the microscope sees")
+        st.subheader("Microscope image")
         if s.image and s.image.exists():
             img, caption = frame_with_scale_bar(s.image, s.image_event)
             st.image(img, caption=caption, use_container_width=True)
         else:
-            st.info("no image yet")
+            st.info("No image yet: the microscope has not taken a frame in this run.")
     with right:
-        st.subheader("What the agent is doing")
+        st.subheader("Steps so far")
         activity_feed(shown)
     confidence_chart(shown)
     counters(s)
@@ -458,16 +463,17 @@ def sample_tests(rows: list[dict]) -> None:
     tests = data.batch_summary(rows)
     st.subheader("Tests on several samples")
     if not tests:
-        st.caption("None yet. Press **Test ×4** in the sidebar to run one measurement on 4 sample versions.")
+        st.markdown("None yet. Press **Test on 4 samples** in the sidebar to run one measurement on 4 sample "
+                    "versions.")
         return
-    st.caption("Each seed is a different sample with a different true size, so the answers are expected to "
-               "differ. What matters is each answer's error against its own sample's true value: **bias** = "
-               "mean error, **±2σ** = spread of the errors, both in % of the true value.")
+    st.markdown("Each seed is a different sample with a different true size, so the answers are expected to "
+                "differ. What matters is each answer's error against its own sample's true value: **bias** is "
+                "the mean error, **±2σ** the spread of the errors, both in % of the true value.")
     tdf = pd.DataFrame([{
-        "started": t["batch"], "challenge": t["challenge"], "runs": t["n"],
-        "seeds": ", ".join(str(x) for x in t["seeds"]), "answers": ", ".join(t["answers"]),
+        "challenge": t["challenge"], "verdict": t["verdict"], "within tolerance": t["passed"],
         "bias %": t["bias_pct"], "±2σ %": t["two_sigma_pct"], "tolerance %": t["tolerance_pct"],
-        "within tolerance": t["passed"], "verdict": t["verdict"]} for t in tests])
+        "answers": ", ".join(t["answers"]), "seeds": ", ".join(str(x) for x in t["seeds"]),
+        "started": t["batch"]} for t in tests])
     st.dataframe(tdf, hide_index=True, use_container_width=True,
                  column_config={"bias %": st.column_config.NumberColumn(format="%+.2f"),
                                 "±2σ %": st.column_config.NumberColumn(format="%.2f"),
@@ -492,11 +498,11 @@ def sample_tests(rows: list[dict]) -> None:
 def history_view() -> None:
     rows = [summary(p, mtime(p), mtime(p.parent / data.LAUNCH_FILE)) for p in traces if data.is_run(p)]
     if not rows:
-        st.info("No runs yet.")
+        st.info("No runs yet. Press **Start run** in the sidebar; each run you start is listed here.")
         return
     sample_tests(rows)
     st.subheader("All runs")
-    cols = ["challenge", "seed", "source", "mode", "answer", "confidence", "time_s", "error_pct", "pass",
+    cols = ["challenge", "answer", "error_pct", "pass", "confidence", "seed", "source", "mode", "time_s",
             "status", "run"]
     df = pd.DataFrame(rows)[cols]
     df["seed"] = df["seed"].astype("Int64")  # blank, not "None", where unknown
@@ -504,8 +510,9 @@ def history_view() -> None:
         df[c] = pd.to_numeric(df[c])
     df[["source", "mode"]] = df[["source", "mode"]].fillna("")
     df["pass"] = df["pass"].map({True: "pass", False: "fail"}).fillna("")  # blank = truth unknown, not a fail
-    st.caption("Click a row to replay that run. Seed / microscope / driver are known for runs started from this "
-               "page; error % needs the true value in the run (not recorded yet).")
+    st.markdown("Click a row to replay that run.")
+    st.caption("Seed, microscope and driver are known for runs started from this page. Error % needs the true "
+                "value in the run, which is not recorded yet.")
 
     def open_selected() -> None:
         sel = ss["history_table"].selection.rows
@@ -524,7 +531,7 @@ if view == "Learn":
 elif view == "History":
     history_view()
 elif live:
-    @st.fragment(run_every=refresh_s)
+    @st.fragment(run_every=LIVE_REFRESH_S)
     def follow() -> None:
         events = load(path)
         if events:
@@ -536,6 +543,6 @@ elif live:
 else:
     events = load(path)
     if not events:
-        st.info("empty trace")
+        st.info("This run has no events yet: it may still be starting. Turn on **Live** to follow it.")
         st.stop()
     render(events, scrub=True)

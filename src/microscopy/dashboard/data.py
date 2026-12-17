@@ -447,3 +447,41 @@ def batch_summary(rows: list[dict]) -> list[dict]:
             "passed": "" if passed is None else f"{passed} / {len(answered)}", "verdict": verdict,
         })
     return sorted(out, key=lambda b: b["batch"], reverse=True)
+
+
+# ---- visual system (see DESIGN.md): one accent, data colours that read on both themes -------------------
+
+ACCENT = "#2f6fc0"  # primary action, focus, current step. Same value in .streamlit/config.toml.
+# Step colours for charts: relative luminance 0.10-0.30, so each clears 3:1 on the light (#ffffff) and the dark
+# (#171614) background. Each step also gets its own marker shape, so colour is never the only cue.
+STEP_STYLE = {
+    "align": ("#b8620b", "circle"),
+    "locate": ("#2e7d4f", "square"),
+    "measure": ("#b0406e", "triangle-up"),
+    "agent": ("#2e7d4f", "square"),  # only in agent runs, which have no locate step
+    "orchestrator": ("#6b6b6b", "diamond"),
+}
+_SUPERSCRIPT = str.maketrans("-0123456789", "⁻⁰¹²³⁴⁵⁶⁷⁸⁹")
+
+
+def format_sci(value: float, unit: str = "") -> str:
+    """2.16e-10 -> '2.16 × 10⁻¹⁰ C': scientific notation as a person writes it."""
+    if not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "not known"
+    if value == 0:
+        return f"0 {unit}".strip()
+    exp = math.floor(math.log10(abs(value)))
+    mant = value / 10**exp
+    if round(abs(mant), 2) >= 10:  # 9.996 rounds up to 10.00
+        mant, exp = mant / 10, exp + 1
+    return f"{mant:.3g} × 10{str(exp).translate(_SUPERSCRIPT)} {unit}".strip()
+
+
+def contrast_ratio(fg: str, bg: str) -> float:
+    """WCAG 2 contrast ratio of two #rrggbb colours."""
+    def lum(h: str) -> float:
+        c = [int(h.lstrip("#")[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+        c = [x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4 for x in c]
+        return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+    hi, lo = sorted((lum(fg), lum(bg)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
