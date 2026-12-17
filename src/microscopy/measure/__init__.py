@@ -10,11 +10,17 @@ Public API:
 
 import math
 
+import numpy as np
+
 from microscopy import align, config, trace
 from microscopy.challenges import spec_for
 from microscopy.instrument import Instrument
 from microscopy.measure.comb import measure_comb
+from microscopy.measure.disc import measure_lens, measure_pillars
 from microscopy.measure.edges import Measurement, measure_feature
+from microscopy.measure.exposure import unclipped_frame
+from microscopy.measure.grating import measure_duty
+from microscopy.measure.pad import measure_pad
 from microscopy.measure.periodic import measure_period
 from microscopy.outage import keep_trying
 from microscopy.types import Briefing, Result
@@ -87,11 +93,79 @@ def _solve_period(inst: Instrument, challenge_id: str) -> Result | None:
                   f"spacing of the repeating pattern: {n} strips agree to {spread:.2%}", debug={"spread": spread, "strips": n})
 
 
+def _refocus(inst: Instrument) -> None:
+    """Focus and stigmate at the measuring view. Locate focuses on a 120 um view and can end up ~100 um off, which
+    blurs sub-micron edges away (entry 9 of docs/LANGA_LOG.md)."""
+    if align.autofocus(inst, span=1.6e-4, steps=9, refine=1):
+        align.autostig(inst)
+        align.autofocus(inst, span=2e-5, steps=3, refine=0)
+
+
+# Views chosen on live sandbox frames (seed 3, scripts/collect_closeups.py):
+# pad: ~82 um with its frame, so 150 um keeps it whole top to bottom (768 rows x 146 nm = 112 um);
+# lens: ~311 um, so 520 um leaves floor all round; pillars: 254 nm at a 4 um view, 256 nm at 8 um, 261 nm at 15 um,
+# so 5 um (5 nm pixels, ~30 pillars); duty: 0.529 at 4 um, 0.524 at 8 um, 0.518 at 15 um, so 8 um (~9 teeth).
+SHAPE_FOV_M = {"um-asic-pad": 150e-6, "um-lens-diameter": 520e-6, "um-lens-pillar-diameter": 5e-6,
+               "um-pic-grating-duty": 8e-6}
+
+
+def _solve_pad(inst: Instrument) -> Result | None:
+    """Pad side across the scan, then down it (scan turned 90 degrees): two independent edges pairs of a square."""
+    sides = []
+    for srot in (0.0, math.pi / 2):
+        keep_trying(lambda srot=srot: inst.set(srot=srot, mag=0.127 / SHAPE_FOV_M["um-asic-pad"]), "view for measuring")
+        img, ro = unclipped_frame(inst)
+        v, det = measure_pad(img, float(ro["pixel"]))
+        trace.emit("measure", "pad_side", params={"srot": srot, "value": v, **det})
+        if math.isfinite(v):
+            sides.append(v)
+    keep_trying(lambda: inst.set(srot=0.0), "undoing the scan rotation")
+    if not sides:
+        return None
+    value = float(np.mean(sides))
+    agree = abs(sides[0] - sides[-1]) / value if len(sides) == 2 else 1.0
+    confidence = 0.8 if agree < 0.005 else (0.5 if agree < 0.015 else 0.2)
+    return Result({"value": value}, confidence,
+                  f"pad side to the outer edge of the buried metal frame; {len(sides)} directions agree to {agree:.2%}",
+                  debug={"sides": sides})
+
+
+def _solve_shape(inst: Instrument, challenge_id: str) -> Result | None:
+    """Lens diameter, pillar diameter, grating duty: one view, (re)focus for the small ones, one frame."""
+    keep_trying(lambda: inst.set(srot=0.0, mag=0.127 / SHAPE_FOV_M[challenge_id]), "view for measuring")
+    if challenge_id != "um-lens-diameter":  # at 520 um the depth of field is far larger than locate's focus error
+        _refocus(inst)
+    img, ro = unclipped_frame(inst)
+    pixel = float(ro["pixel"])
+    if challenge_id == "um-lens-diameter":
+        value, det = measure_lens(img, pixel)
+        good = det.get("rms_rel", 1.0) < 0.003
+        why = f"circle through {det.get('rays_kept', 0)} edge points, off the circle by {det.get('rms_rel', 1.0):.2%}"
+    elif challenge_id == "um-lens-pillar-diameter":
+        value, det = measure_pillars(img, pixel)
+        good = det.get("spread", 1.0) < 0.03
+        why = f"median of {det.get('pillars', 0)} pillars (outer edge of the bright rim), spread {det.get('spread', 1.0):.1%}"
+    else:
+        value, det = measure_duty(img, pixel)
+        good = det.get("spread", 1.0) < 0.02
+        why = f"tooth width / pitch from the steep walls of {det.get('teeth', 0)} teeth, spread {det.get('spread', 1.0):.1%}"
+    trace.emit("measure", "shape", params={"challenge": challenge_id, "value": value, **det})
+    if not math.isfinite(value):
+        return None
+    # Agreement inside one frame cannot see a wrong edge definition, so confidence stays moderate.
+    return Result({"value": float(value)}, 0.7 if good else 0.3, why, debug=det)
+
+
 def solve(inst: Instrument, briefing: Briefing) -> Result:
     """Answer: {"value": float in SI}. MEMS pitch, width and gap use comb.py, lens period and
-    grating pitch use periodic.py; the rest is still the BASELINE:
-    zoom to a fixed FOV, one frame, threshold-edge runs."""
+    grating pitch use periodic.py, the pad pad.py, lens and pillar diameters disc.py, grating duty grating.py;
+    the rest is still the BASELINE: zoom to a fixed FOV, one frame, threshold-edge runs."""
     spec = spec_for(briefing)
+    if spec.challenge_id in SHAPE_FOV_M:
+        res = _solve_pad(inst) if spec.challenge_id == "um-asic-pad" else _solve_shape(inst, spec.challenge_id)
+        if res is not None:
+            trace.result("measure", res)
+            return res
     if spec.specimen == "soimems" and spec.quantity in COMB_FOV_M:
         res = _solve_comb(inst, spec.quantity)
         if res is not None:
