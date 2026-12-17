@@ -20,7 +20,10 @@ def test_snapshot_has_16_measure_challenges():
 @pytest.mark.parametrize("mod,keys", [(align, set()), (locate, {"x", "y"}), (measure, {"value"})])
 def test_solvers_return_valid_shape(stub_inst, mod, keys):
     r = mod.solve(stub_inst, challenges.briefing("um-mems-width"))
-    assert isinstance(r, Result) and set(r.answer) == keys and r.why
+    # measure may return no answer (confidence 0) when the stub shows nothing to measure; the orchestrator then
+    # submits FALLBACK_VALUE (test_failed_measure_still_submits_placeholder)
+    empty_ok = mod is measure and r.answer == {} and r.confidence == 0.0
+    assert isinstance(r, Result) and (set(r.answer) == keys or empty_ok) and r.why
     assert all(math.isfinite(v) for v in r.answer.values())
     assert 0.0 <= r.confidence <= 1.0
 

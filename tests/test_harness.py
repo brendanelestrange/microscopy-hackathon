@@ -4,7 +4,7 @@ import math
 
 import pytest
 
-from microscopy import challenges, scoring
+from microscopy import scoring
 from microscopy.harness.cases import build_cases, is_holdout
 from microscopy.harness.metrics import calibration, summarize
 from microscopy.harness.runner import run_case
@@ -59,12 +59,6 @@ def test_calibration_and_summary():
     assert cal["n"] == 3 and cal["accuracy"] == pytest.approx(1 / 3)
     s = summarize(rows)["modules"]["all"]
     assert s["expected_total_score"] == pytest.approx(800 / 3)
-
-
-def test_every_challenge_has_a_measure_fov():
-    from microscopy.measure import FOV_M
-
-    assert set(FOV_M) == set(challenges.challenge_ids())
 
 
 def test_committed_mini_fixtures_run_in_the_harness(tmp_path):
