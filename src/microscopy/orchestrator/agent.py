@@ -9,10 +9,12 @@ Design (docs/COMPETITION.md + README "Claude agent"):
   submit goes through a human approval gate.
 - Tools are the modules' public functions (align.autofocus, locate.find_candidates, measure.measure_feature,
   run_stage, ...). Owners improve the tools; the agent picks up the improvement automatically.
-- Claude never invents the measured value: propose_submit(value=None) uses the last tool measurement,
-  and an explicit value must be within 10 % of a tool measurement.
-- Wall clock counts. Hard stops: config.SUBMIT_DEADLINE_S and config.LLM_MAX_TURNS. On a stop, a refusal
-  or an API error the run falls back to the scripted measure stage, so we always have an answer.
+- Claude never invents the measured value: it can only propose an ACCEPTED value (Tools.candidates):
+  a run_stage('measure') value, or two good=true measure_feature readings at the same view that agree within
+  the tolerance. The submitted number is the accepted value itself, never Claude's copy of it.
+- Scored time (the server's run clock) counts. Hard stops: config.SUBMIT_DEADLINE_S and config.LLM_MAX_TURNS; heavy
+  tools are refused when they could run past the action budget or the deadline. On a stop, a refusal or an API
+  error the run falls back to the best-supported value, else the scripted measure stage.
 - Everything ends in orchestrator.finalize (the only place that submits).
 """
 
@@ -42,9 +44,25 @@ DEADLINE_MARGIN_S = 30.0
 MIN_WRITES_LEFT = 10  # stop calling Claude below this: the submit itself is a write
 WARN_TURNS_LEFT = 6  # tell Claude to propose when this few turns remain...
 WARN_WRITES_LEFT = 45  # ...or this few actions (a scripted measure takes ~20-40)
-# Worst-case actions per heavy tool, from the live scored traces of 2026-12-17 (max seen, rounded up).
-TOOL_WRITES = {"refocus": 70, "run_stage/align": 30, "run_stage/locate": 20, "run_stage/measure": 20,
-               "autofocus": 15, "align_column": 15, "measure_feature": 15}  # stop asking Claude this long before SUBMIT_DEADLINE_S
+# Worst-case actions per heavy tool. Live scored traces of 2026-12-17, max seen per call, rounded up: align 29,
+# locate 16, measure 31 (um-lens-pillar-diameter), autofocus 12, align_column 13. refocus is the measure module's
+# contract (<= 30 actions; the old one took 39-71). measure_feature only scans a frame: 0 actions in all 68 calls.
+TOOL_WRITES = {"refocus": 30, "run_stage/align": 30, "run_stage/locate": 20, "run_stage/measure": 35,
+               "autofocus": 15, "align_column": 15}
+# Worst-case wall seconds per heavy tool in the same traces (max seen, rounded up). The scored clock leaves out
+# engine waits, so it runs slower than wall time (um-mems-pitch scored 757 => t <= 139 s at 269 s wall): these are
+# upper bounds. refocus: 30 actions at the slowest rate seen (um-pic-cladding, 374 s for 71 actions = 5.3 s each).
+TOOL_SECONDS = {"refocus": 160, "run_stage/align": 70, "run_stage/locate": 75, "run_stage/measure": 110,
+                "autofocus": 35, "align_column": 50}
+# A scripted measure with every quality gate passed is proposed at once. Live: confidence 1.0 was right
+# (um-lens-diameter, submitted at 98 s, 785 points); 0.83 (um-asic-m3-width) and 0.67 (um-asic-m1-width) were wrong.
+CONFIDENT_STAGE = 1.0
+# Live: no run got a right value after 3 rejected measure_feature readings in a row (um-asic-pad: 8 in a row while
+# changing detector/spot/dwell; um-tilt-height: 8, then one good=true reading that was wrong); the solved runs never
+# had more than 1 between scripted measures / refocus, which reset the count.
+MAX_REJECTED_IN_A_ROW = 3
+# Live: the only run with more than 3 scripted measures (um-tilt-height, 5 calls) got the same failure every time.
+MAX_MEASURE_STAGES = 3
 SETTABLE = {"focus", "stigX", "stigY", "mag", "srot", "rot", "tilt", "res", "dwell", "contrast", "brightness",
             "gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY", "spot", "detector"}
 
@@ -57,10 +75,16 @@ The microscope starts badly misaligned (gun, aperture, stigmation), defocused, t
 away from the target. Automatic alignment procedures are locked. The tools wrap tested code: use them, prefer the
 coarse ones (run_stage, autofocus, align_column) and look at images only when a decision needs it.
 
-Numbers come from tools, never from your own estimate of an image: measure with measure_feature or
-run_stage("measure"), then call propose_submit. propose_submit ends the run, so call it once, as soon as you
-are reasonably sure or when time is short. Keep your text to one short sentence per turn: it is shown live
-to the team and judges as the reason for each action."""
+Numbers come from tools, never from your own estimate of an image. Only accepted values can be submitted: a
+run_stage("measure") value, or a measure_feature value with good=true repeated at the same view (two good readings
+agreeing within the tolerance). good=true on one frame is not proof; never average readings that disagree.
+Propose at once when run_stage("measure") passes all gates (confidence 1.0) or two independent readings agree.
+
+run_stage("measure") may set scan rotation (srot) to make lines run upright: that is on purpose, leave it.
+A reading at another view (mag, srot, stage, tilt) is not a re-check of an earlier number.
+
+propose_submit ends the run, so call it once, as soon as you are reasonably sure or when time is short. Keep your
+text to one short sentence per turn: it is shown live to the team and judges as the reason for each action."""
 
 
 def _schema(props: dict, required: list[str] | None = None) -> dict:
@@ -76,7 +100,8 @@ TOOLS: list[dict] = [
     {"name": "set_controls", "description": "Set instrument controls in SI units (m, rad). Allowed keys: "
      + ", ".join(sorted(SETTABLE)) + ". Each call costs one write (budget 180).",
      "input_schema": _schema({"values": {"type": "object", "description": "control -> value"}}, ["values"])},
-    {"name": "move_to", "description": "Move the stage to x, y in metres (range +/- 6e-4).",
+    {"name": "move_to", "description": "Move the stage to x, y in metres (range +/- 6e-4). Image offsets map to "
+     "stage x, y only at srot 0.",
      "input_schema": _schema({"x": {"type": "number"}, "y": {"type": "number"}}, ["x", "y"])},
     {"name": "ensure_imaging", "description": "Pump the chamber and switch the beam on if needed.",
      "input_schema": _schema({})},
@@ -86,22 +111,24 @@ TOOLS: list[dict] = [
      "input_schema": _schema({})},
     {"name": "refocus", "description": "Focus and remove astigmatism for the current view: a wide stigY sweep at a "
      "30 um view (read as two line foci), then focus and a fine stig check here. Use when a frame under 30 um "
-     "looks smeared or measure_feature reports good=false. About 60 frames. Returns focus, stigX, stigY.",
+     "looks smeared or measure_feature reports good=false. Slow: up to 30 actions. Returns focus, stigX, stigY.",
      "input_schema": _schema({})},
     {"name": "find_candidates", "description": "Scan a frame and return up to k likely target positions "
-     "(pixel and the stage x, y that would centre each, with a score). Needs scan rotation 0.",
+     "(pixel and the stage x, y that would centre each, with a score). Sets srot to 0 first if it is not.",
      "input_schema": _schema({"k": {"type": "integer", "minimum": 1, "maximum": 10}}, ["k"])},
     {"name": "run_stage", "description": "Run a whole scripted stage: 'align' (column + focus), 'locate' "
-     "(search the stage and centre the target), 'measure' (zoom and measure). Returns answer, confidence, why.",
+     "(search the stage and centre the target), 'measure' (zoom and measure; at most 3 per run). Returns answer, "
+     "confidence (share of quality gates passed), why, and the view it left.",
      "input_schema": _schema({"name": {"type": "string", "enum": ["align", "locate", "measure"]}}, ["name"])},
     {"name": "measure_feature", "description": "Scan a frame at the current view and measure the task's quantity "
-     "in it with the challenge's own method (pad, lens, pillars, grating duty, M1-M4 tracks) or generic edges "
-     "otherwise. Returns value (SI or ratio), number of samples, their relative spread, and details.why / "
-     "details.good. Quick re-check after run_stage('measure'): same view, one frame.", "input_schema": _schema({})},
+     "in it with the challenge's own method, or generic edges otherwise. Returns value (SI or ratio), samples, "
+     "spread, details.good, reject_reason when rejected, and whether the value is accepted. To re-check "
+     "run_stage('measure'), call it right after without changing any control.", "input_schema": _schema({})},
     {"name": "ask_human", "description": "Ask the operator a short question (costs wall-clock time). Use rarely.",
      "input_schema": _schema({"question": {"type": "string"}}, ["question"])},
-    {"name": "propose_submit", "description": "Final answer. value: null to use the last tool measurement, or a "
-     "number within 10 % of one. confidence: 0-1, your probability the value is within tolerance. Ends the run.",
+    {"name": "propose_submit", "description": "Final answer. value: null for the best-supported accepted value, "
+     "or a number within the tolerance of an accepted value (that accepted value is submitted). confidence: 0-1, "
+     "your probability the value is within tolerance. Ends the run.",
      "input_schema": _schema({"value": {"type": ["number", "null"]}, "confidence": {"type": "number"},
                               "why": {"type": "string"}}, ["value", "confidence", "why"])},
 ]
@@ -113,37 +140,131 @@ def _png_b64(img) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
+def _agree(a: float, b: float, tol: float) -> bool:
+    """Two readings agree when they differ by at most the challenge tolerance (relative)."""
+    return abs(a - b) <= tol * max(abs(a), abs(b))
+
+
+def _view_key(c: dict) -> tuple:
+    """What makes two frames "the same view": mag, scan rotation, stage position and tilt (rounded)."""
+    def f(k: str, nd: int) -> float:
+        try:
+            return round(float(c.get(k) or 0.0), nd)
+        except (TypeError, ValueError):
+            return 0.0
+
+    mag = float(c.get("mag") or 0.0)
+    return (float(f"{mag:.4g}"), f("srot", 3), f("stageX", 8), f("stageY", 8), f("tilt", 3))
+
+
 class Tools:
     """Executes tool calls against the instrument. Every result is JSON text, or text + image blocks."""
 
     def __init__(self, inst: Instrument, briefing: Briefing, ask: Callable[[str], str] | None):
         self.inst, self.briefing, self.ask = inst, briefing, ask
         self.spec = challenges.spec_for(briefing)
-        self.measurements: list[float] = []  # accepted only: solver answers and measure_feature good=true
-        self.rejected: list[float] = []  # finite but flagged good=false: never submitted
+        self.seq = 0  # order of readings, so ties go to the latest
+        self.stage_values: list[dict] = []  # finite run_stage('measure') answers: {value, confidence, view, seq}
+        self.readings: list[dict] = []  # measure_feature good=true readings: {value, view, seq}; good=false never kept
+        self.last_stage: dict | None = None  # last scripted measure result: the context= for measure_feature
+        self.stage_view: tuple | None = None  # the view the last scripted measure left
+        self.rejected_in_a_row = 0
+        self.measure_stages = 0
         self.proposal: dict | None = None
+
+    # ---- what may be submitted ------------------------------------------------
+    def _repeats(self) -> list[dict]:
+        """Groups of >= 2 good readings at one view that all agree within the tolerance (never disagreeing ones)."""
+        tol, out, seen = self.spec.tolerance, [], set()
+        for r in self.readings:
+            group = [x for x in self.readings if x["view"] == r["view"] and x["value"] >= r["value"]
+                     and _agree(x["value"], r["value"], tol)]  # window from r up: every pair agrees
+            ids = frozenset(x["seq"] for x in group)
+            if len(group) >= 2 and ids not in seen:
+                seen.add(ids)
+                out.append({"value": sum(x["value"] for x in group) / len(group), "n": len(group),
+                            "seq": max(ids)})
+        return out
+
+    def candidates(self) -> list[dict]:
+        """Accepted values, best-supported first. Tiers, each from the live traces of 2026-12-17:
+        1. two independent readings agree (scripted vs scripted or vs a good measure_feature): um-mems-pitch was
+           solved this way (scripted 14.467 / 14.447 um, measure_feature 14.447 um).
+        2. a scripted measure with all gates passed (um-lens-diameter, confidence 1.0, solved).
+        3. two good measure_feature readings at one view that agree: um-mems-gap was solved on 1.5421 / 1.5416 um
+           while its scripted values (16 nm, 6 nm at confidence 0.5, plausibility gate failed) were absurd.
+        4. other scripted values, highest confidence first.
+        A single good measure_feature reading is not accepted: good=true readings were wrong in
+        um-lens-pillar-diameter (471/490/467 nm), um-asic-m3-width (198/285/425 nm) and um-tilt-height (47.5 um).
+        Repetition only catches noise, not a method that is wrong every time (471/467 nm would pass it)."""
+        tol, out = self.spec.tolerance, []
+        for i, s in enumerate(self.stage_values):
+            others = [o["value"] for j, o in enumerate(self.stage_values) if j != i] + [r["value"] for r in self.readings]
+            tier = 1 if any(_agree(s["value"], v, tol) for v in others) else 2 if s["confidence"] >= CONFIDENT_STAGE else 4
+            out.append({"value": s["value"], "tier": tier, "confidence": s["confidence"], "seq": s["seq"],
+                        "source": f"run_stage('measure') confidence {s['confidence']:.2f}"})
+        for g in self._repeats():
+            tier = 1 if any(_agree(g["value"], s["value"], tol) for s in self.stage_values) else 3
+            out.append({"value": g["value"], "tier": tier, "confidence": 0.0, "seq": g["seq"],
+                        "source": f"{g['n']} agreeing measure_feature readings at one view"})
+        return sorted(out, key=lambda c: (c["tier"], -c["confidence"], -c["seq"]))
+
+    def best(self) -> list[float]:
+        return [c["value"] for c in self.candidates()[:3]]
+
+    def _advice(self) -> str | None:
+        c = self.candidates()
+        if c and c[0]["tier"] == 1:  # live um-lens-period: scripted 309.4 nm and a reading of 311.4 nm agreed at
+            # 279 s, then it kept checking until the 180 actions ran out and nothing was submitted
+            return "Two independent readings agree: call propose_submit(value=null) now."
+        if c and c[0]["tier"] == 2:
+            return "The scripted measure passed every quality gate: call propose_submit(value=null) now."
+        return None
+
+    # ---- budget ---------------------------------------------------------------
+    def refusal(self, key: str) -> str | None:
+        """Why a heavy tool must not start now (it could spend the last actions or run past the deadline), or None."""
+        need = TOOL_WRITES.get(key, 0)
+        left = WRITE_BUDGET - self.inst.ledger.writes
+        if need and left - need < MIN_WRITES_LEFT:  # live um-lens-period: refocus ran past the 180-action budget
+            return f"{key} needs up to {need} actions but only {left} are left"
+        secs, t = TOOL_SECONDS.get(key, 0), elapsed_s(self.inst)
+        # The loop only checks the deadline before asking Claude; one refocus took 374 s (um-pic-cladding)
+        if secs and t + secs > config.SUBMIT_DEADLINE_S:
+            return f"{key} can take {secs} s but only {max(config.SUBMIT_DEADLINE_S - t, 0):.0f} s are left"
+        return None
 
     def call(self, name: str, args: dict) -> list[dict] | str:
         fn = getattr(self, f"t_{name}", None)
         if fn is None or not isinstance(args, dict):
             raise ValueError(f"unknown tool or bad input: {name}")
         key = f"{name}/{args.get('name')}" if name == "run_stage" else name
-        need = TOOL_WRITES.get(key, 0)
-        left = WRITE_BUDGET - self.inst.ledger.writes
-        if need and left - need < MIN_WRITES_LEFT:  # live um-lens-period: refocus ran past the 180-action budget
-            raise ValueError(f"{key} needs up to {need} actions but only {left} are left: call propose_submit now")
+        if why := self.refusal(key):
+            raise ValueError(f"{why}: call propose_submit now")
         return fn(**args)
+
+    # ---- tools ------------------------------------------------------------------
+    def _srot_note(self, srot: float) -> str | None:
+        # Live: in most runs Claude read srot ~85 deg after the scripted measure, took it for leftover
+        # misalignment and zeroed it, then compared readings from a different view.
+        if self.stage_view is not None and abs(srot) > 1e-3 and round(srot, 3) == self.stage_view[1]:
+            return "srot was set on purpose by run_stage('measure') to make lines upright: leave it."
+        return None
 
     def t_get_state(self) -> str:
         ro = self.inst.readouts()
         st = ro.get("stage") or {}
         ctl = self.inst.controls()
-        return json.dumps({
+        out = {
             "mag": ro.get("mag"), "pixel_m": ro.get("pixel"), "focus_m": ro.get("focus"), "stage": st,
             "srot": ctl.get("srot"), "res": ctl.get("res"), "vacuum": ro.get("vacuum"), "beam": ro.get("beam"),
             "meters": parse_panel(ro), "time_used_s": round(elapsed_s(self.inst), 1),
             "writes_left": WRITE_BUDGET - self.inst.ledger.writes, "touch_alarms": self.inst.ledger.touch_alarms,
-        }, default=str)
+            "accepted_values": self.best(),
+        }
+        if note := self._srot_note(float(ctl.get("srot") or 0.0)):
+            out["srot_note"] = note
+        return json.dumps(out, default=str)
 
     def t_acquire_view(self) -> list[dict]:
         img, ro = self.inst.acquire()
@@ -155,10 +276,18 @@ class Tools:
         bad = sorted(set(values) - SETTABLE)
         if bad:
             raise ValueError(f"not allowed: {bad}")
-        return json.dumps(self.inst.set(**values), default=str)
+        out = self.inst.set(**values)
+        if "srot" in values and self.stage_view is not None:
+            out = {**out, "note": "srot changed: readings now are not re-checks of the run_stage('measure') value."}
+        return json.dumps(out, default=str)
 
     def t_move_to(self, x: float, y: float) -> str:
-        return json.dumps(self.inst.move_to(float(x), float(y)), default=str)
+        out = self.inst.move_to(float(x), float(y))
+        srot = float(self.inst.controls().get("srot") or 0.0)
+        if abs(srot) > 1e-6:
+            out = {**out, "note": f"srot is {math.degrees(srot):.1f} deg: image directions are rotated, so offsets "
+                                  "read off an image are not stage x, y."}
+        return json.dumps(out, default=str)
 
     def t_ensure_imaging(self) -> str:
         align.ensure_imaging(self.inst)
@@ -172,29 +301,86 @@ class Tools:
 
     def t_refocus(self) -> str:
         measure.refocus(self.inst)
+        self.rejected_in_a_row = 0  # a sharper frame is a real reason to measure again
         c = self.inst.controls()
         return json.dumps({k: c.get(k) for k in ("focus", "stigX", "stigY", "mag")}, default=str)
 
     def t_find_candidates(self, k: int = 5) -> str:
+        # Pixel -> stage positions are only right at srot 0 (imaging.geometry); find_candidates cannot see srot,
+        # and after the scripted measure srot is often ~85 deg. So reset it here rather than return wrong positions.
+        out: dict = {}
+        srot = float(self.inst.controls().get("srot") or 0.0)
+        if abs(srot) > 1e-6:
+            self.inst.set(srot=0.0)
+            out["note"] = (f"srot was {math.degrees(srot):.1f} deg; set to 0 so the stage positions are right. "
+                           "This is a new view.")
         img, ro = self.inst.acquire()
-        return json.dumps([c.to_dict() for c in locate.find_candidates(img, ro, self.spec, k=int(k))])
+        out["candidates"] = [c.to_dict() for c in locate.find_candidates(img, ro, self.spec, k=int(k))]
+        return json.dumps(out)
 
     def t_run_stage(self, name: str) -> str:
+        if name == "measure":
+            if self.measure_stages >= MAX_MEASURE_STAGES:
+                raise ValueError(f"run_stage('measure') already ran {MAX_MEASURE_STAGES} times: propose_submit your "
+                                 f"best accepted value {self.best()}")
+            self.measure_stages += 1
         res = {"align": align, "locate": locate, "measure": measure}[name].solve(self.inst, self.briefing)
-        if name == "measure" and math.isfinite(res.answer.get("value", math.nan)):
-            self.measurements.append(float(res.answer["value"]))
-        return json.dumps({"answer": res.answer, "confidence": res.confidence, "why": res.why}, default=str)
+        out = {"answer": res.answer, "confidence": res.confidence, "why": res.why}
+        if name == "measure":
+            v = res.answer.get("value")
+            ok = isinstance(v, (int, float)) and math.isfinite(v)
+            self.last_stage = {"value": float(v) if ok else None, "confidence": float(res.confidence),
+                               "debug": dict(res.debug or {})}
+            ctl = self.inst.controls()
+            self.stage_view = _view_key(ctl)
+            self.rejected_in_a_row = 0
+            out["view"] = {"mag": ctl.get("mag"), "srot_deg": round(math.degrees(float(ctl.get("srot") or 0.0)), 1)}
+            if note := self._srot_note(float(ctl.get("srot") or 0.0)):
+                out["srot_note"] = note
+            if ok:
+                self.seq += 1
+                self.stage_values.append({"value": float(v), "confidence": float(res.confidence),
+                                          "view": self.stage_view, "seq": self.seq})
+                if advice := self._advice():
+                    out["advice"] = advice
+        return json.dumps(out, default=str)
 
     def t_measure_feature(self) -> str:
+        if self.rejected_in_a_row >= MAX_REJECTED_IN_A_ROW:
+            raise ValueError(f"{MAX_REJECTED_IN_A_ROW} rejected readings in a row: stop re-measuring. propose_submit "
+                             f"your best accepted value {self.best()}, or run_stage('measure') once")
         img, ro = self.inst.acquire()
-        m = measure.measure_feature(img, ro, self.spec)
-        if math.isfinite(m.value):
-            # good=false values on live frames were streak widths (~4e-7 m on three challenges): never accept them
-            (self.measurements if (m.details or {}).get("good") else self.rejected).append(m.value)
+        view = _view_key(self.inst.controls())
+        m = measure.measure_feature(img, ro, self.spec, context=self.last_stage)
+        det = m.details or {}
+        good = bool(det.get("good")) and math.isfinite(m.value)  # `good` is the only flag; measure folds checks into it
         out = m.to_dict()
-        if math.isfinite(m.value) and not (m.details or {}).get("good"):
+        if not good:
+            # good=false values on live frames were streak widths (~4e-7 m on three challenges): never accept them
+            self.rejected_in_a_row += 1
             out["accepted"] = False
-            out["note"] = "good=false: rejected, cannot be submitted. Fix the view or use run_stage('measure')."
+            out["reject_reason"] = str(det.get("reject_reason") or det.get("dedicated_method_failed") or "good=false")
+            out["note"] = "rejected: cannot be submitted."
+            if self.rejected_in_a_row >= MAX_REJECTED_IN_A_ROW:
+                out["note"] += (f" {MAX_REJECTED_IN_A_ROW} in a row: measure_feature is off now. propose_submit your "
+                                f"best accepted value {self.best()} or run_stage('measure') once.")
+            return json.dumps(out, default=str)
+        self.rejected_in_a_row = 0
+        tol = self.spec.tolerance
+        same = [r["value"] for r in self.readings if r["view"] == view]
+        self.seq += 1
+        self.readings.append({"value": float(m.value), "view": view, "seq": self.seq})
+        out["accepted"] = any(_agree(m.value, c["value"], tol) for c in self.candidates())
+        if same and not any(_agree(m.value, v, tol) for v in same):
+            out["note"] = (f"disagrees with {same} at this same view by more than {tol:.1%}: not repeatable. "
+                           "Do not average; measure once more or propose another accepted value.")
+        elif not out["accepted"]:
+            out["note"] = (f"good, but one reading is not enough: measure again without changing any control; "
+                           f"two readings must agree within {tol:.1%}.")
+        if self.stage_view is not None and view != self.stage_view:
+            out["view_note"] = "different view from run_stage('measure'): not a re-check of its value."
+        if advice := self._advice():
+            out["advice"] = advice
         return json.dumps(out, default=str)
 
     def t_ask_human(self, question: str) -> str:
@@ -205,15 +391,20 @@ class Tools:
         return reply
 
     def t_propose_submit(self, value: float | None, confidence: float, why: str) -> str:
-        if not self.measurements:
-            raise ValueError("no accepted measurement yet (good=false values are rejected): call run_stage('measure') "
-                             "or measure_feature on a clean view first")
-        last = self.measurements[-1]
+        cands = self.candidates()
+        if not cands:
+            raise ValueError("no accepted value yet: need a run_stage('measure') value, or two good=true measure_feature "
+                             "readings at the same view that agree within the tolerance")
         if value is None:
-            value = last
-        elif not any(abs(value - m) <= 0.1 * abs(m) for m in self.measurements):
-            raise ValueError(f"value {value} is not within 10 % of any accepted measurement {self.measurements}")
-        self.proposal = {"value": float(value), "confidence": float(min(max(confidence, 0.0), 1.0)), "why": why}
+            pick = cands[0]
+        else:
+            near = [c for c in cands if _agree(float(value), c["value"], self.spec.tolerance)]
+            if not near:  # live um-lens-pillar-diameter: Claude submitted the mean of disagreeing readings
+                raise ValueError(f"value {value} is not within {self.spec.tolerance:.1%} of an accepted value "
+                                 f"{[c['value'] for c in cands]}")
+            pick = min(near, key=lambda c: (c["tier"], abs(c["value"] - float(value))))
+        self.proposal = {"value": float(pick["value"]), "confidence": float(min(max(confidence, 0.0), 1.0)),
+                         "why": why, "source": pick["source"]}
         return "proposal recorded; the run ends now"
 
 
@@ -235,6 +426,8 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
     spec = challenges.spec_for(briefing)
     tools = Tools(inst, briefing, ask)
     system = [{"type": "text", "text": SYSTEM, "cache_control": {"type": "ephemeral"}}]
+    # Live um-asic-pad and um-tilt-height each spent a turn on ask_human only to read "No operator is available".
+    tool_list = TOOLS if ask else [t for t in TOOLS if t["name"] != "ask_human"]
     task = (f"Challenge {briefing.id}. Task: {briefing.brief}\n\nParsed target: quantity={spec.quantity}, "
             f"feature={spec.feature}, unit={spec.unit}, tolerance={spec.tolerance:.1%}. {spec.hint}")
     messages: list[dict] = [{"role": "user", "content": task}]
@@ -252,7 +445,7 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
         turns_left = config.LLM_MAX_TURNS - turn
         if not warned and (turns_left <= WARN_TURNS_LEFT or writes_left <= WARN_WRITES_LEFT) and messages[-1]["role"] == "user":
             note = (f"Budget nearly spent: {turns_left} turns and {writes_left} actions left. Stop exploring. Call "
-                    f"propose_submit now with your best accepted measurement {tools.measurements[-3:]}, or run_stage('measure') once if there is none.")
+                    f"propose_submit now with your best accepted value {tools.best()}, or run_stage('measure') once if there is none.")
             if isinstance(messages[-1]["content"], list):
                 messages[-1]["content"].append({"type": "text", "text": note})
             else:
@@ -260,7 +453,7 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
             trace.emit("agent", "budget_warning", params={"turns_left": turns_left, "writes_left": writes_left}, why=note)
             warned = True
         try:
-            resp = llm.create(system=system, tools=TOOLS, messages=messages)
+            resp = llm.create(system=system, tools=tool_list, messages=messages)
         except Exception as e:  # noqa: BLE001 - API down must not lose the run: fall back
             trace.emit("agent", "llm_error", params={"error": f"{type(e).__name__}: {e}"}, why="LLM call failed")
             stop_reason = "llm_error"
@@ -280,7 +473,7 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
         uses = [b for b in content if b.get("type") == "tool_use"]
         if not uses:
             if tools.proposal is None and turn < config.LLM_MAX_TURNS - 1:
-                messages.append({"role": "user", "content": "Call propose_submit now (value null = last measurement)."})
+                messages.append({"role": "user", "content": "Call propose_submit now (value null = best accepted value)."})
                 continue
             stop_reason = "end_turn"
             break
@@ -301,20 +494,27 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
             stop_reason = "proposed"
             break
 
-    if tools.proposal is None and tools.measurements:  # fallback 1: Claude's last tool measurement, no extra time
-        why = f"agent stopped ({stop_reason}) without a proposal: last tool measurement"
+    cands = tools.candidates()
+    lone = tools.readings[-1]["value"] if tools.readings else None  # good=true but never repeated
+    if tools.proposal is None and cands:  # fallback 1: best-supported accepted value (Tools.candidates), no extra time
+        why = f"agent stopped ({stop_reason}) without a proposal: best supported value, {cands[0]['source']}"
         trace.emit("agent", "fallback", why=why)
-        final = Result({"value": tools.measurements[-1]}, 0.0, why, debug={"fallback": True})
+        final = Result({"value": cands[0]["value"]}, 0.0, why, debug={"fallback": True})
     elif tools.proposal is None:  # fallback 2: always end with an answer
         why = f"agent stopped ({stop_reason}) without a proposal: scripted measure fallback"
         trace.emit("agent", "fallback", why=why)
         if WRITE_BUDGET - inst.ledger.writes < MIN_WRITES_LEFT:  # no room for the solver: keep the submit
             res = Result({}, 0.0, "no actions left for the scripted measure")
+        elif lone is not None and tools.refusal("run_stage/measure"):  # it could cost the submit; we have a reading
+            res = Result({}, 0.0, "no room for the scripted measure")
         else:
             try:
                 res = measure.solve(inst, briefing)
             except Exception as e:  # noqa: BLE001 - a broken stage must not lose the run
                 res = Result({}, 0.0, f"measure raised {type(e).__name__}: {e}")
+        if not valid_answer(briefing.kind, res.answer) and lone is not None:
+            # a lone good=true reading is weak (um-tilt-height's was wrong) but beats the fixed placeholder
+            res = Result({"value": lone}, 0.0, f"{res.why}; last good=true reading, not repeated")
         if not valid_answer(briefing.kind, res.answer):
             res = fallback_result(briefing, res)
         final = Result(res.answer, 0.0, f"{why}; {res.why}", debug={"fallback": True})
@@ -327,7 +527,7 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
         trace.emit("human", "approval", params={"approved": ok, "wait_s": round(time.monotonic() - t0, 2)})
         if not ok:  # rejected: keep the measurement but record that a human vetoed the agent's reasoning
             p = {**p, "why": f"human rejected agent proposal; kept value. {p['why']}", "confidence": 0.0}
-        final = Result({"value": p["value"]}, p["confidence"], p["why"], debug={"fallback": False})
+        final = Result({"value": p["value"]}, p["confidence"], p["why"], debug={"fallback": False, "source": p["source"]})
     final.debug.update(agent_stop=stop_reason, tokens=tokens, turns=len([m for m in messages if m["role"] == "assistant"]))
     trace.emit("agent", "result", params={"answer": final.answer, "stop": stop_reason, "tokens": tokens},
                confidence=final.confidence, why=final.why)

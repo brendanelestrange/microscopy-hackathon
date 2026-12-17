@@ -47,22 +47,34 @@ def test_claude_cannot_invent_the_number(monkeypatch):
     from microscopy import measure
 
     monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
-    turns = [("measure_feature", {}), ("propose_submit", {"value": 123.0, "confidence": 0.99, "why": "guess"})]
+    turns = [("measure_feature", {}), ("measure_feature", {}),
+             ("propose_submit", {"value": 123.0, "confidence": 0.99, "why": "guess"})]
     res, llm, _, _ = go(turns)
-    last_results = llm.requests[2]["messages"][-1]["content"]
-    assert last_results[0]["is_error"] and "not within 10 %" in last_results[0]["content"]
+    last_results = llm.requests[3]["messages"][-1]["content"]
+    assert last_results[0]["is_error"] and "not within 1.5%" in last_results[0]["content"]
     assert res.debug["fallback"]  # never got a valid proposal -> fallback
 
 
-def test_fallback_reuses_last_tool_measurement(monkeypatch):
+def test_proposal_is_snapped_to_the_accepted_value(monkeypatch):
+    """Claude's rounded copy of a number is never what gets submitted (um-asic-m3-width: 3.85e-7 for 3.816e-7)."""
+    from microscopy import measure
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
+    turns = [("measure_feature", {}), ("measure_feature", {}),
+             ("propose_submit", {"value": 4.15e-7, "confidence": 0.5, "why": "rounded"})]
+    res, *_ = go(turns)
+    assert res.answer["value"] == 4.13e-7 and not res.debug["fallback"]
+
+
+def test_fallback_uses_best_supported_value_without_extra_work(monkeypatch):
     from microscopy import measure
 
     calls = []
     monkeypatch.setattr(measure, "solve", lambda *a: calls.append(1))
     monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
-    res, *_ = go([("measure_feature", {}), ("refusal", None)])
-    assert res.debug["fallback"] and "last tool measurement" in res.why
-    assert calls == [] and res.debug["would_submit"]
+    res, *_ = go([("measure_feature", {}), ("measure_feature", {}), ("refusal", None)])
+    assert res.debug["fallback"] and "best supported value" in res.why
+    assert calls == [] and res.debug["would_submit"] and res.answer["value"] == 4.13e-7
 
 
 def test_tool_errors_are_returned_not_raised():
@@ -142,15 +154,20 @@ def test_good_false_measurement_is_never_submitted(monkeypatch):
     first = llm.requests[1]["messages"][-1]["content"][0]["content"]
     assert '"accepted": false' in first
     rejected = llm.requests[2]["messages"][-1]["content"][0]
-    assert rejected["is_error"] and "no accepted measurement" in rejected["content"]
+    assert rejected["is_error"] and "no accepted value" in rejected["content"]
     assert res.answer["value"] == 6.0e-5 and "scripted measure" in res.why
 
 
-def test_good_true_measurement_is_accepted(monkeypatch):
+def test_repeated_good_measurement_is_accepted(monkeypatch):
     from microscopy import measure
 
     monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
-    res, *_ = go([("measure_feature", {}), ("propose_submit", {"value": None, "confidence": 0.7, "why": "x"})])
+    res, llm, _, _ = go([("measure_feature", {}), ("measure_feature", {}),
+                         ("propose_submit", {"value": None, "confidence": 0.7, "why": "x"})])
+    first = json.loads(llm.requests[1]["messages"][-1]["content"][0]["content"])
+    second = json.loads(llm.requests[2]["messages"][-1]["content"][0]["content"])
+    assert first["accepted"] is False and "one reading is not enough" in first["note"]
+    assert second["accepted"] is True
     assert res.answer["value"] == 4.13e-7 and not res.debug["fallback"]
 
 
@@ -169,9 +186,197 @@ def test_heavy_tool_refused_when_actions_would_run_out():
     """Live um-lens-period: a refocus (39-64 actions) ran past the 180-action budget and the run ended unsubmitted."""
     from microscopy.orchestrator import agent
 
+    assert agent.TOOL_WRITES["refocus"] == 30  # the measure module's contract for the new refocus
     inst = FakeInstrument.for_challenge(CID, seed=1)
     tools = agent.Tools(inst, challenges.briefing(CID), None)
-    inst.ledger.writes = agent.WRITE_BUDGET - 50
+    inst.ledger.writes = agent.WRITE_BUDGET - 35
     with pytest.raises(ValueError, match="call propose_submit now"):
         tools.call("refocus", {})
     assert tools.call("get_state", {})  # cheap tools still work
+
+
+# ---- acceptance policy, budget and srot rules (live scored runs of 2026-12-17) ------------------------------------
+
+def _m(value: float, good: bool = True, **details):
+    from microscopy.measure.generic import Measurement
+
+    return Measurement(value=value, value_px=10.0, n_samples=4, spread=0.0, method="test",
+                       details={"good": good, **details})
+
+
+def _tools(cid: str = CID):
+    from microscopy.orchestrator import agent
+
+    inst = FakeInstrument.for_challenge(cid, seed=1)
+    return agent.Tools(inst, challenges.briefing(cid), None), inst
+
+
+def _stage(tools, value, conf):
+    tools.seq += 1
+    tools.stage_values.append({"value": value, "confidence": conf, "view": (1.0,), "seq": tools.seq})
+
+
+def _reading(tools, value, view=(1.0,)):
+    tools.seq += 1
+    tools.readings.append({"value": value, "view": view, "seq": tools.seq})
+
+
+def test_disagreeing_good_readings_are_not_averaged(monkeypatch):
+    """Live um-lens-pillar-diameter: 471/490/467 nm all good=true, Claude submitted their mean (wrong)."""
+    from microscopy import measure
+
+    vals = iter([4.71e-7, 4.90e-7])
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _m(next(vals)))
+    turns = [("measure_feature", {}), ("measure_feature", {}),
+             ("propose_submit", {"value": 4.8e-7, "confidence": 0.6, "why": "mean"})]
+    res, llm, _, _ = go(turns)
+    second = json.loads(llm.requests[2]["messages"][-1]["content"][0]["content"])
+    assert second["accepted"] is False and "not repeatable" in second["note"]
+    refused = llm.requests[3]["messages"][-1]["content"][0]
+    assert refused["is_error"] and "no accepted value" in refused["content"]
+    assert res.debug["fallback"]
+
+
+def test_repeat_needs_the_same_view(monkeypatch):
+    """Readings at two mags (um-pic-cladding: 1.6996 at 2200x, 1.7021 at 2700x, wrong) are not a repeat."""
+    from microscopy import measure
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _m(1.70))
+    tools, inst = _tools("um-pic-cladding")
+    tools.call("measure_feature", {})
+    inst.set(mag=float(inst.controls()["mag"]) * 1.2)
+    out = json.loads(tools.call("measure_feature", {}))
+    assert out["accepted"] is False and tools.candidates() == []
+
+
+def test_measure_feature_gets_the_scripted_result_as_context(monkeypatch):
+    from microscopy import measure
+    from microscopy.types import Result
+
+    seen = []
+    monkeypatch.setattr(measure, "measure_feature", lambda img, ro, spec, context=None: seen.append(context) or _m(5e-7))
+    monkeypatch.setattr(measure, "solve", lambda *a: Result({"value": 4.9e-7}, 0.5, "solver", debug={"k": 1}))
+    tools, _ = _tools()
+    tools.call("measure_feature", {})
+    tools.call("run_stage", {"name": "measure"})
+    tools.call("measure_feature", {})
+    assert seen == [None, {"value": 4.9e-7, "confidence": 0.5, "debug": {"k": 1}}]
+
+
+def test_reject_reason_is_shown_and_rejections_are_capped(monkeypatch):
+    """Live um-asic-pad / um-tilt-height: 8 rejected readings in a row while Claude changed detector, dwell, tilt."""
+    from microscopy import measure
+    from microscopy.orchestrator import agent
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _m(4e-7, False, reject_reason="implausible"))
+    tools, _ = _tools()
+    outs = [json.loads(tools.call("measure_feature", {})) for _ in range(agent.MAX_REJECTED_IN_A_ROW)]
+    assert all(o["reject_reason"] == "implausible" and o["accepted"] is False for o in outs)
+    assert "measure_feature is off now" in outs[-1]["note"]
+    with pytest.raises(ValueError, match="rejected readings in a row"):
+        tools.call("measure_feature", {})
+
+
+def test_scripted_measure_is_capped(monkeypatch):
+    from microscopy import measure
+    from microscopy.orchestrator import agent
+    from microscopy.types import Result
+
+    monkeypatch.setattr(measure, "solve", lambda *a: Result({}, 0.0, "no sidewall band"))
+    tools, _ = _tools()
+    for _ in range(agent.MAX_MEASURE_STAGES):
+        tools.call("run_stage", {"name": "measure"})
+    with pytest.raises(ValueError, match="already ran"):
+        tools.call("run_stage", {"name": "measure"})
+
+
+def test_all_gates_passed_means_propose_now(monkeypatch):
+    """Live um-lens-diameter: confidence 1.0, proposed at once, solved. 0.83 (um-asic-m3-width) was wrong."""
+    from microscopy import measure
+    from microscopy.types import Result
+
+    conf = iter([1.0, 0.83])
+    monkeypatch.setattr(measure, "solve", lambda *a: Result({"value": 4.27e-4}, next(conf), "circle fit"))
+    tools, _ = _tools()
+    assert "propose_submit(value=null) now" in json.loads(tools.call("run_stage", {"name": "measure"}))["advice"]
+    tools2, _ = _tools()
+    tools2.measure_stages, tools2.stage_values = 0, []
+    assert "advice" not in json.loads(tools2.call("run_stage", {"name": "measure"}))
+
+
+def test_fallback_order_agreement_then_full_gates_then_repeats_then_confidence():
+    tools, _ = _tools("um-mems-gap")  # tolerance 3 %
+    # um-mems-gap: scripted 16 nm and 6 nm (conf 0.5) were absurd; two readings at one view (1.5421/1.5416 um) right
+    _stage(tools, 1.585e-8, 0.5)
+    _stage(tools, 6.4e-9, 0.5)
+    _reading(tools, 1.5421e-6)
+    _reading(tools, 1.5416e-6)
+    assert tools.candidates()[0]["tier"] == 3 and abs(tools.candidates()[0]["value"] - 1.54185e-6) < 1e-12
+    _stage(tools, 9.0e-7, 1.0)  # all gates passed beats a repeat
+    assert tools.candidates()[0]["value"] == 9.0e-7
+    _stage(tools, 1.55e-6, 0.4)  # agrees with the repeated readings: independent agreement beats everything
+    assert tools.candidates()[0]["tier"] == 1 and tools.candidates()[0]["value"] == 1.55e-6
+
+    lone, _ = _tools("um-lens-period")
+    _stage(lone, 3.094e-7, 0.83)  # um-lens-period: scripted 309.4 nm and a reading of 311.4 nm agreed
+    _stage(lone, 1.211e-6, 0.17)
+    assert [c["tier"] for c in lone.candidates()] == [4, 4] and lone.candidates()[0]["value"] == 3.094e-7
+    _reading(lone, 3.114e-7)
+    assert lone.candidates()[0]["tier"] == 1 and lone.candidates()[0]["value"] == 3.094e-7
+    assert "Two independent readings agree" in lone._advice()
+
+
+def test_fallback_runs_scripted_measure_before_a_lone_reading(monkeypatch):
+    from microscopy import measure
+    from microscopy.types import Result
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
+    monkeypatch.setattr(measure, "solve", lambda *a: Result({"value": 6.0e-5}, 0.5, "solver"))
+    res, *_ = go([("measure_feature", {}), ("refusal", None)])
+    assert res.answer["value"] == 6.0e-5 and "scripted measure" in res.why
+
+    monkeypatch.setattr(measure, "solve", lambda *a: Result({}, 0.0, "no square pad"))
+    res, *_ = go([("measure_feature", {}), ("refusal", None)])
+    assert res.answer["value"] == 4.13e-7 and "not repeated" in res.why
+
+
+def test_srot_left_by_the_measure_stage_is_explained_not_fixed(monkeypatch):
+    """Live: Claude zeroed the scripted measure's srot (~85 deg) in um-mems-width, -gap, -pitch, m3, grating-pitch."""
+    from microscopy import measure
+    from microscopy.types import Result
+
+    def solve(inst, briefing):
+        inst.set(srot=1.48)
+        return Result({"value": 4.0e-7}, 0.5, "upright lines")
+
+    monkeypatch.setattr(measure, "solve", solve)
+    tools, inst = _tools()
+    inst.set(rot=0.0, tilt=0.0)  # the fake starts with stage rotation; find_candidates needs it at 0 too
+    out = json.loads(tools.call("run_stage", {"name": "measure"}))
+    assert out["view"]["srot_deg"] == pytest.approx(84.8, abs=0.1) and "on purpose" in out["srot_note"]
+    assert "on purpose" in json.loads(tools.call("get_state", {}))["srot_note"]
+    assert "not stage x, y" in json.loads(tools.call("move_to", {"x": 0.0, "y": 0.0}))["note"]
+    cands = json.loads(tools.call("find_candidates", {"k": 2}))
+    assert "set to 0" in cands["note"] and float(inst.controls()["srot"]) == 0.0
+    assert "not re-checks" in json.loads(tools.call("set_controls", {"values": {"srot": 0.5}}))["note"]
+
+
+def test_heavy_tool_refused_near_the_deadline():
+    """The loop checks the clock only before asking Claude; one refocus took 374 s (um-pic-cladding)."""
+    from microscopy import config
+
+    tools, inst = _tools()
+    inst.ledger.run = {"time_used": config.SUBMIT_DEADLINE_S - 100}
+    with pytest.raises(ValueError, match="s are left: call propose_submit now"):
+        tools.call("refocus", {})
+    with pytest.raises(ValueError, match="s are left"):
+        tools.call("run_stage", {"name": "measure"})
+    assert tools.refusal("autofocus") is None
+
+
+def test_ask_human_hidden_without_an_operator():
+    """Live um-asic-pad and um-tilt-height wasted a turn each on 'No operator is available'."""
+    _, llm, _, _ = go([("text", "ok")])
+    assert "ask_human" not in [t["name"] for t in llm.requests[0]["tools"]]
+    _, llm, _, _ = go([("text", "ok")], ask=lambda q: "yes")
+    assert "ask_human" in [t["name"] for t in llm.requests[0]["tools"]]
