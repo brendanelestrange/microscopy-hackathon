@@ -1,0 +1,38 @@
+{
+ "m4_f15_7938.png": {
+  "run": "20261217-150850-um-asic-m4-width-LIVE",
+  "frame": 15,
+  "rows": [
+   312,
+   456
+  ],
+  "cols": [
+   null,
+   null
+  ]
+ },
+ "m4_f61_7938.png": {
+  "run": "20261217-150850-um-asic-m4-width-LIVE",
+  "frame": 61,
+  "rows": [
+   312,
+   456
+  ],
+  "cols": [
+   null,
+   null
+  ]
+ },
+ "m1_f60_21167.png": {
+  "run": "20261217-150207-um-asic-m1-width-LIVE",
+  "frame": 60,
+  "rows": [
+   null,
+   null
+  ],
+  "cols": [
+   432,
+   592
+  ]
+ }
+}
