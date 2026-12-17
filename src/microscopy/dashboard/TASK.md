@@ -23,6 +23,18 @@ Experimenter front end (no terminal needed):
   Seed / source / mode are not in the trace, so the dashboard writes `launch.json` next to runs it starts.
 - Error vs truth needs the truth in the trace as `params.truth = {"value": SI}` (`data.truth_of`); the
   orchestrator does not emit it yet.
+
+For non-computational scientists (plain words first, code details last):
+- **Learn** view: how a run works, the three steps (`data.STAGE_INFO`) and a glossary (`data.GLOSSARY`), which
+  also feeds the tooltips on every control and number.
+- Run view: "What the microscope sees" (frame with a scale bar from the logged magnification,
+  `data.field_of_view` / `data.scale_bar`, and field of view / magnification / focus in the caption) and
+  "What the agent is doing" (`data.activity`: each module message once, in words). Raw events, settings and
+  per-module judgements are in a collapsed "Technical details" section.
+- **Test ×4**: the same challenge on the next 4 non-holdout seeds (`data.test_seeds`), one run after another.
+  Each seed is a different sample with a different true size, so History reports each answer's error against
+  its own true value: bias (mean error), ±2σ of the errors, and how many are within tolerance
+  (`data.batch_summary`). Without the truth in the trace it says the answers can't be checked yet.
 ```
 uv run streamlit run src/microscopy/dashboard/app.py       # replay or live-follow runs/**/trace.jsonl
 uv run python scripts/make_example_trace.py [--agent]       # regenerate the shipped example

@@ -11,11 +11,13 @@ import json
 import math
 import re
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlencode
 
 from microscopy import challenges, config, trace
+from microscopy.imaging import geometry
 
 EXAMPLE = Path(__file__).with_name("example") / "trace.jsonl"
 STAGE_MODULES = ("align", "locate", "measure", "orchestrator", "agent")
@@ -138,17 +140,24 @@ def read_launch(run_dir: Path) -> dict:
     return {}
 
 
+_SCALES = ((1e-3, "mm"), (1e-6, "µm"), (1e-9, "nm"))
+
+
+def display_unit(value: float, unit: str = "m") -> tuple[str, float]:
+    """(label, metres per label) that suits `value`: 4.1e-5 m -> ('µm', 1e-6). Dimensionless -> ('no unit', 1)."""
+    if unit != "m":
+        return "no unit", 1.0
+    return next(((name, sc) for sc, name in _SCALES if abs(value) >= sc), ("nm", 1e-9))
+
+
 def format_value(value, unit: str = "m") -> str:
     """SI -> what an experimenter reads: 4.123e-7 m -> '412.3 nm'. Dimensionless (unit '1') stays a number."""
     if not isinstance(value, (int, float)) or not math.isfinite(value):
         return "–"
     if unit != "m":
         return f"{value:.4g}"
-    a = abs(value)
-    for scale, name in ((1e-3, "mm"), (1e-6, "µm")):
-        if a >= scale:
-            return f"{value / scale:.4g} {name}"
-    return f"{value / 1e-9:.4g} nm"
+    name, scale = display_unit(value)
+    return f"{value / scale:.4g} {name}"
 
 
 def timeline(events: list[dict]) -> list[tuple[float, str, float]]:
@@ -242,6 +251,7 @@ def run_summary(path: Path) -> dict:
         "error_pct": None if err is None else round(100 * err, 3),
         "pass": None if err is None or sp is None else abs(err) <= sp.tolerance,
         "status": "done" if "submit" in prog.done else "incomplete",
+        "batch": meta.get("batch"),  # id of a test on several samples, for runs started as one
     }
 
 
@@ -280,3 +290,160 @@ def theme_query(dark: bool, trace: str | None = None, view: str | None = None) -
     if view:
         params["view"] = view
     return "?" + urlencode(params)
+
+
+# ---- plain language: for experimenters who have not seen the code -------------------------------------
+
+STAGE_INFO = {
+    "align": ("Align the microscope", "Straighten the electron beam (gun, aperture, stigmator) so images are sharp."),
+    "locate": ("Find the feature", "Map the sample at low magnification, recognise the target and focus on it."),
+    "measure": ("Measure", "Zoom in, find the feature's edges and turn pixels into metres."),
+    "agent": ("AI agent at work", "Claude chooses the next microscope action itself, using the same tools."),
+    "submit": ("Answer", "In a dry run the answer is shown here and never sent to the competition."),
+    "orchestrator": ("Decision", "Checks the answer is valid and decides what would be submitted."),
+}
+
+GLOSSARY = {
+    "Challenge": "One of the 16 competition tasks: a feature on a virtual sample to measure (a width, pitch, "
+                 "diameter ...).",
+    "Seed": "Picks one version of the virtual sample and of the starting misalignment. Different seeds are "
+            "different samples: the feature's true size changes too. The same seed always gives the same "
+            "starting point, so a run can be repeated exactly.",
+    "Fake / sandbox": "fake: a synthetic microscope on this computer, instant, no key needed. sandbox: your own "
+                      "copy of the competition's virtual SEM over the internet (needs a key). Neither is scored.",
+    "Scripted / agent": "scripted: fixed steps align → locate → measure. agent: Claude decides each step "
+                        "(needs an Anthropic API key).",
+    "Dry run": "The agent works out an answer but never submits it. This page only starts dry runs.",
+    "Tolerance": "How close to the true value an answer must be to count, e.g. ±1 %. Outside it scores zero.",
+    "Confidence": "The agent's own estimate (0 to 1) that its answer is within tolerance. A self-assessment, "
+                  "not a check against the truth.",
+    "Field of view": "Width of the area shown in the image. Higher magnification = smaller field of view.",
+    "Magnification": "Here defined as 127 mm divided by the field of view (the competition's convention).",
+    "Focus (working distance)": "Distance at which the beam is focused. Sharp images need it at the sample "
+                                "surface.",
+    "Stigmation": "Correction of an elliptical (astigmatic) beam, which smears edges in one direction.",
+    "Electron dose": "Total charge the beam has put on the sample, in coulombs. Less is better: dose costs points "
+                     "and can damage real samples.",
+    "Settings changed": "Number of microscope settings the agent changed. A run may change at most 180.",
+    "Stage collision": "The sample stage came too close to the lens (a touch alarm): −50 points each.",
+    "Test on several samples": "The same measurement on several seeds (sample versions). Each answer is "
+                               "compared with that sample's true value: bias is the mean error, ±2σ the "
+                               "spread of the errors. The answers themselves differ because the samples do.",
+    "Holdout seed": "Seeds divisible by 5 are kept aside for the final evaluation; tests skip them so we don't "
+                    "tune the method on them.",
+}
+
+_UM = re.compile(r"(\d)\s?um\b")
+# Panel meters the align module names in its messages, in words (see align/column.py).
+_METERS = {"wobble_px": "beam wobble (aperture alignment)", "stig_shift_px": "stigmator-centre shift",
+           "gun_transmission": "beam current"}
+
+
+def plain(text: str) -> str:
+    """Small fixes so module messages read well: '295 um' -> '295 µm', meter names in words."""
+    text = _UM.sub(r"\1 µm", text or "")
+    for name, words in _METERS.items():
+        text = text.replace(name, words)
+    return text
+
+
+def activity(events: list[dict]) -> list[dict]:
+    """The run as a story: each pipeline message once, in order, with the stage it belongs to."""
+    out: list[dict] = []
+    for e in events:
+        why = plain(e.get("why", "")).strip()
+        if e.get("module") not in STAGE_INFO or not why:
+            continue
+        if out and out[-1]["text"] == why:  # `result` and `stage` repeat the same line
+            continue
+        out.append({"t": float(e.get("t", 0.0)), "module": e["module"], "text": why,
+                    "confidence": e.get("confidence")})
+    return out
+
+
+def confidence_words(c: float | None) -> str:
+    if c is None:
+        return "not stated"
+    # "high" = sure enough that the pipeline stops refining (config.SUBMIT_CONFIDENCE)
+    return "high" if c >= config.SUBMIT_CONFIDENCE else "medium" if c >= 0.5 else "low"
+
+
+def field_of_view(image_event: dict | None) -> float | None:
+    """Width of the frame in metres, from the magnification logged with it."""
+    mag = (image_event or {}).get("params", {}).get("mag")
+    if not isinstance(mag, (int, float)) or mag <= 0:
+        return None
+    return geometry.pixel_size({"mag": mag}) * geometry.IMAGE_W
+
+
+def scale_bar(fov_m: float, width_px: int, frac: float = 0.2) -> tuple[float, int, str]:
+    """A round scale-bar length (1, 2 or 5 x 10^k m) near `frac` of the frame: (metres, pixels, label)."""
+    target = fov_m * frac
+    k = math.floor(math.log10(target))
+    length = max(m * 10.0**k for m in (1, 2, 5) if m * 10.0**k <= target)
+    return length, round(length / fov_m * width_px), format_value(length)
+
+
+def trace_label(path: Path, runs_dir: Path = config.RUNS_DIR) -> str:
+    """'17 Dec 17:05:28 · um-lens-diameter' instead of a directory name."""
+    if path == EXAMPLE:
+        return "example run (shipped with the dashboard)"
+    name = path.parent.name
+    if is_run(path, runs_dir):
+        m = _RUN_ID.match(name)
+        stamp = time.strptime(name[:15], "%Y%m%d-%H%M%S")
+        return f"{time.strftime('%d %b %H:%M:%S', stamp)} · {m['challenge']}{' · LIVE' if m['live'] else ''}"
+    return f"benchmark · {trace_key(path, runs_dir)}"
+
+
+def test_seeds(start: int, n: int = 4) -> list[int]:
+    """n seeds from `start` on, skipping holdout seeds (seed % 5 == 0)."""
+    seeds, s = [], max(int(start), 1)
+    while len(seeds) < n:
+        if s % config.HOLDOUT_MODULUS:
+            seeds.append(s)
+        s += 1
+    return seeds
+
+
+def batch_summary(rows: list[dict]) -> list[dict]:
+    """One row per test on several samples (runs sharing a `batch`).
+
+    Each seed is a different sample with a different true size, so the answers themselves are expected to
+    differ: only their errors against each sample's true value say how well the method works. Bias = mean
+    error (trueness), ±2σ = spread of the errors (precision), both in % of the true value.
+    """
+    groups: dict[str, list[dict]] = {}
+    for r in rows:
+        if r.get("batch"):
+            groups.setdefault(r["batch"], []).append(r)
+    out = []
+    for batch, rs in groups.items():
+        rs = sorted(rs, key=lambda r: (r["seed"] is None, r["seed"]))
+        cid = rs[0]["challenge"]
+        sp = challenges.spec(cid) if cid in challenges.challenge_ids() else None
+        answered = [r for r in rs if isinstance(r["value_si"], (int, float)) and math.isfinite(r["value_si"])]
+        errs = [r["error_pct"] for r in answered if r.get("error_pct") is not None]
+        checked = len(errs) == len(answered) and bool(errs)
+        bias = sum(errs) / len(errs) if checked else None
+        two_sigma = (2 * (sum((e - bias) ** 2 for e in errs) / (len(errs) - 1)) ** 0.5
+                     if checked and len(errs) > 1 else None)
+        passed = sum(1 for r in answered if r["pass"]) if checked else None
+        if not answered:
+            verdict = "no answers yet"
+        elif not checked:
+            verdict = "can't be checked: the true values are not recorded in these runs yet"
+        elif passed == len(answered):
+            verdict = "all within tolerance"
+        else:
+            verdict = f"{passed} of {len(answered)} within tolerance"
+        out.append({
+            "batch": batch, "challenge": cid, "source": rs[0]["source"], "mode": rs[0]["mode"],
+            "seeds": [r["seed"] for r in answered], "answers": [r["answer"] for r in answered],
+            "errors_pct": errs if checked else None, "n": len(answered),
+            "bias_pct": None if bias is None else round(bias, 2),
+            "two_sigma_pct": None if two_sigma is None else round(two_sigma, 2),
+            "tolerance_pct": None if sp is None else 100 * sp.tolerance,
+            "passed": "" if passed is None else f"{passed} / {len(answered)}", "verdict": verdict,
+        })
+    return sorted(out, key=lambda b: b["batch"], reverse=True)

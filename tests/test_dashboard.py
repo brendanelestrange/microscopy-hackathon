@@ -46,7 +46,7 @@ def test_app_renders_example_headless(monkeypatch):
     at = AppTest.from_file(str(APP), default_timeout=30)
     at.run()
     assert not at.exception, at.exception
-    assert any("writes" in m.label for m in at.metric)
+    assert any("settings changed" in m.label for m in at.metric)
 
 
 # ---- experimenter front end ------------------------------------------------------------------------------
@@ -200,11 +200,14 @@ def test_app_renders_history_and_run_panel(monkeypatch, tmp_path):
     assert not at.exception, at.exception
     assert any(b.label == "Run" for b in at.sidebar.button)
     assert at.sidebar.selectbox[0].value == "um-lens-diameter"
-    assert {r.label for r in at.sidebar.radio} >= {"Source", "Mode"}
+    assert {r.label for r in at.sidebar.radio} == {"3 · Microscope", "4 · Who drives"}
+    assert {b.label for b in at.sidebar.button} == {"Run", "Test ×4"}
     assert any(m.label == "answer" for m in at.metric)
-    at.session_state["view"] = "History"
-    at.run()
-    assert not at.exception, at.exception
+    for view in ("History", "Learn"):
+        at.session_state["view"] = view
+        at.run()
+        assert not at.exception, at.exception
+    assert any("Glossary" in h.value for h in at.subheader)
 
 
 def test_theme_reload_url_keeps_trace_and_view(tmp_path):
@@ -217,3 +220,93 @@ def test_theme_reload_url_keeps_trace_and_view(tmp_path):
     assert data.theme_query(True, key, "History") == \
         "?embed_options=dark_theme&trace=20261217-100000-um-asic-pad&view=History"
     assert data.theme_query(False) == "?embed_options=light_theme"
+
+
+# ---- plain language + repeatability tests ----------------------------------------------------------------
+
+def test_activity_reads_as_a_story():
+    events = [_ev(0, "instrument", "set"), {**_ev(1, "align", "autofocus", 1.0), "why": "moved -295 um to sharp"},
+              {**_ev(2, "locate", "result", 2.0, confidence=0.0), "why": "found the pad"},
+              {**_ev(3, "locate", "stage", 2.0, confidence=0.0), "why": "found the pad"},
+              {**_ev(4, "human", "approval", 3.0), "why": "ok"}]
+    steps = data.activity(events)
+    assert [(s["module"], s["text"]) for s in steps] == [("align", "moved -295 µm to sharp"),
+                                                          ("locate", "found the pad")]
+    assert all(m in data.STAGE_INFO for m in data.STAGE_MODULES)  # every module a step can come from has a name
+
+
+def test_example_trace_story_and_units():
+    steps = data.activity(load(EXAMPLE))
+    assert steps and all(s["text"] for s in steps)
+    assert data.plain("width 12um, 3 um") == "width 12 µm, 3 µm" and data.plain("umbrella") == "umbrella"
+    assert data.plain("wobble_px: 10.9 -> 0.0 px") == "beam wobble (aperture alignment): 10.9 -> 0.0 px"
+
+
+@pytest.mark.parametrize("c,want", [(None, "not stated"), (0.0, "low"), (0.3, "low"), (0.5, "medium"),
+                                    (0.8, "medium"), (0.9, "high")])
+def test_confidence_words(c, want):
+    assert data.confidence_words(c) == want
+
+
+def test_field_of_view_and_scale_bar():
+    assert data.field_of_view({"params": {"mag": 1000.0}}) == pytest.approx(127e-6)  # hfw = 0.127 / mag
+    assert data.field_of_view({"params": {}}) is None and data.field_of_view(None) is None
+    length, px, text = data.scale_bar(127e-6, 512)
+    assert length == pytest.approx(20e-6) and text == "20 µm" and px == round(20 / 127 * 512)
+    assert data.scale_bar(1.27e-3, 512)[2] == "200 µm" and data.scale_bar(6e-7, 512)[2] == "100 nm"
+
+
+def test_display_unit():
+    assert data.display_unit(4.1e-5) == ("µm", 1e-6) and data.display_unit(3e-9) == ("nm", 1e-9)
+    assert data.display_unit(0.43, "1") == ("no unit", 1.0)
+
+
+def test_trace_labels(tmp_path):
+    run = _write_trace(tmp_path / "20261217-170528-um-lens-diameter", [_ev(0, "align", "probe")])
+    bench = _write_trace(tmp_path / "harness-x" / "case" / "measure", [_ev(0, "align", "probe")])
+    assert data.trace_label(run, tmp_path) == "17 Dec 17:05:28 · um-lens-diameter"
+    assert data.trace_label(bench, tmp_path) == "benchmark · harness-x/case/measure"
+    assert data.trace_label(EXAMPLE, tmp_path).startswith("example run")
+
+
+def test_test_seeds_skip_holdout():
+    assert data.test_seeds(1) == [1, 2, 3, 4]
+    assert data.test_seeds(3) == [3, 4, 6, 7]
+    assert all(s % 5 for s in data.test_seeds(5, n=10))
+
+
+def _row(batch, seed, value, challenge="um-lens-diameter", err=None, tol=0.01):
+    return {"batch": batch, "seed": seed, "value_si": value, "answer": data.format_value(value),
+            "challenge": challenge, "source": "fake", "mode": "scripted", "error_pct": err,
+            "pass": None if err is None else abs(err) <= 100 * tol}
+
+
+def test_sample_test_without_truth_says_it_cannot_be_checked():
+    # Real numbers from seeds 1-4 of um-lens-diameter: the samples differ (true 43.75 ... 76.26 µm).
+    rows = [_row("b", s, v) for s, v in zip((1, 2, 3, 4), (43.9e-6, 42.73e-6, 75.04e-6, 76.5e-6), strict=True)]
+    t = data.batch_summary(rows)[0]
+    assert t["n"] == 4 and t["seeds"] == [1, 2, 3, 4] and t["answers"][0] == "43.9 µm"
+    assert t["bias_pct"] is None and t["two_sigma_pct"] is None and t["errors_pct"] is None
+    assert t["verdict"].startswith("can't be checked")  # never a repeatability verdict from different samples
+
+
+def test_sample_test_with_truth_reports_bias_precision_and_passes():
+    errs = (0.34, 3.84, 0.27, 0.31)  # the same four runs, against each sample's true value
+    rows = [_row("b", s, v, err=e) for s, v, e in
+            zip((1, 2, 3, 4), (43.9e-6, 42.73e-6, 75.04e-6, 76.5e-6), errs, strict=True)]
+    t = data.batch_summary([*rows, _row(None, 9, 1.0)])[0]
+    assert t["bias_pct"] == pytest.approx(1.19, abs=0.01) and t["two_sigma_pct"] == pytest.approx(3.53, abs=0.01)
+    assert t["passed"] == "3 / 4" and t["verdict"] == "3 of 4 within tolerance" and t["tolerance_pct"] == 1.0
+    good = [_row("g", s, 1e-6, err=0.1) for s in (1, 2)]
+    assert data.batch_summary(good)[0]["verdict"] == "all within tolerance"
+
+
+def test_sample_test_groups_by_batch():
+    out = {b["batch"] for b in data.batch_summary([_row("a", 1, 1e-6), _row("b", 1, 1e-6), _row(None, 1, 1e-6)])}
+    assert out == {"a", "b"}
+
+
+def test_history_row_carries_the_test_batch(tmp_path):
+    run = _write_trace(tmp_path / "20261217-100000-um-lens-diameter", [_ev(0, "align", "probe")])
+    data.write_launch(run.parent, challenge="um-lens-diameter", seed=1, source="fake", mode="scripted", batch="b7")
+    assert data.history(tmp_path)[0]["batch"] == "b7"
