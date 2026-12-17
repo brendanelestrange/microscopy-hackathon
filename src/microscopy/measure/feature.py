@@ -92,8 +92,11 @@ def _frame_value(cid: str, img: np.ndarray, ro: dict, pixel: float) -> tuple[flo
     return nan, nan, 0, nan, {"why": f"no frame method for {cid}"}
 
 
-def measure_feature(img: np.ndarray, ro: dict, spec: TargetSpec) -> Measurement:
-    """One-frame measurement (agent tool) with the challenge's own frame method, at the view the agent set."""
+def measure_feature(img: np.ndarray, ro: dict, spec: TargetSpec, context: dict | None = None) -> Measurement:
+    """One-frame measurement (agent tool) with the challenge's own frame method, at the view the agent set.
+
+    context: what the scripted measure stage last returned for this run ({"value", "confidence", "debug"}), when the
+    caller has it. Used only to cross-check this frame's reading; None means no cross-check."""
     from microscopy import measure as m
 
     pixel = m._pixel(ro)
