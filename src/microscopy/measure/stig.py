@@ -18,6 +18,8 @@ from microscopy.outage import keep_trying
 SWEEP = np.round(np.linspace(-0.6, 0.9, 16), 3)  # 0.1 steps; a peak is ~0.2 wide (score / 5 at +-0.1)
 SECOND_PEAK = 0.25  # a second peak counts if at least this share of the highest
 DIP = 0.6  # ... and the score between them falls below this share of the lower peak
+MIN_CONTRAST = 3.0  # best / median score below this: stig does not show at this view (live, 30 um: M4 1.2,
+# pillars 4.5 and 6, grating 28)
 
 
 def _refine(x: np.ndarray, y: np.ndarray, i: int) -> float:
@@ -47,16 +49,27 @@ def best_stig(x: np.ndarray, y: np.ndarray) -> tuple[float, dict]:
     return (a + b) / 2, {"peaks": sorted([a, b]), "two": True}
 
 
-def sweep_stig(inst: Instrument) -> float:
-    """Sweep stigY at the current view and focus, set and return the estimate."""
+def sweep_stig(inst: Instrument) -> float | None:
+    """Sweep stigY at the current view and focus; set and return the estimate. If stig does not show at this view,
+    put the stigmator back and return None."""
+    start = float(keep_trying(inst.controls, "reading the stigmator")["stigY"])
     scores = []
     for v in SWEEP:
         keep_trying(lambda v=v: inst.set(stigY=float(v)), "setting the stigmator")
         img, _ = keep_trying(inst.acquire, "stigmator sweep")
         scores.append(edge_score(img)[0])
+    y = np.maximum(np.array(scores), 0.0)
+    contrast = float(y.max() / max(np.median(y), 1e-9))
+    if contrast < MIN_CONTRAST:
+        keep_trying(lambda: inst.set(stigY=start), "setting the stigmator back")
+        trace.emit("measure", "stig_sweep", params={"stigY": start, "contrast": contrast,
+                                                    "scores": [round(v) for v in scores]},
+                   why="stig does not show at this view: stigmator left as it was")
+        return None
     value, det = best_stig(SWEEP, np.array(scores))
     value = float(np.clip(value, -1.0, 1.0))
     keep_trying(lambda: inst.set(stigY=value), "setting the stigmator")
-    trace.emit("measure", "stig_sweep", params={"stigY": value, **det, "scores": [round(s) for s in scores]},
+    trace.emit("measure", "stig_sweep", params={"stigY": value, **det, "contrast": contrast,
+                                                "scores": [round(v) for v in scores]},
                why="midpoint of the two line foci" if det["two"] else "single peak")
     return value

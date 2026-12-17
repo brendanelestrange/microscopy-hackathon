@@ -103,6 +103,7 @@ def _solve_period(inst: Instrument, challenge_id: str) -> Result | None:
 # autoStig: 0.285). The hill-climbing align.autostig locked onto one line focus instead (pillars -0.01, M2 -0.16,
 # M4 0.68), so it is only used for the last +-0.1 at the measuring view, once focus is close.
 STIG_FOV_M = 30e-6
+PILLARS_ENOUGH = 20  # fewer clean pillars than this at full resolution: try the frame binned 2x2
 
 
 def refocus(inst: Instrument) -> None:
@@ -113,11 +114,15 @@ def refocus(inst: Instrument) -> None:
     if small:
         keep_trying(lambda: inst.set(mag=0.127 / STIG_FOV_M), "view for stigmating")
     align.autofocus(inst, span=1.6e-4, steps=9, refine=1)
-    sweep_stig(inst)
+    found = sweep_stig(inst) is not None
     align.autofocus(inst, span=4e-5, steps=5, refine=1)
     if small:
         keep_trying(lambda: inst.set(mag=mag), "back to the measuring view")
-        if align.autofocus(inst, span=2e-5, steps=5, refine=1):
+        if not found:  # coarse tracks (M4) look the same at every stig at 30 um: sweep where the blur shows
+            align.autofocus(inst, span=4e-5, steps=5, refine=1)
+            sweep_stig(inst)
+            align.autofocus(inst, span=1e-5, steps=3, refine=0)
+        elif align.autofocus(inst, span=2e-5, steps=5, refine=1):
             align.autostig(inst, span=0.1)
             align.autofocus(inst, span=1e-5, steps=3, refine=0)
 
@@ -164,6 +169,12 @@ def frame_measure(challenge_id: str, img: np.ndarray, pixel: float) -> tuple[flo
                 f"{det.get('rms_rel', 1.0):.2%}"), det.get("rms_rel", 1.0) < 0.003)
     if challenge_id == "um-lens-pillar-diameter":
         value, det = measure_pillars(img, pixel)
+        if det.get("pillars", 0) < PILLARS_ENOUGH:  # live seed 4, 5 um view: 8 clean at full res, 39 binned 2x2
+            h, w = (np.asarray(img).shape[0] // 2) * 2, (np.asarray(img).shape[1] // 2) * 2
+            binned = np.asarray(img, dtype=np.float64)[:h, :w].reshape(h // 2, 2, w // 2, 2).mean(axis=(1, 3))
+            v2, d2 = measure_pillars(binned, 2 * pixel)
+            if d2.get("pillars", 0) > det.get("pillars", 0):
+                value, det = v2, {**d2, "binned": 2}
         return (value, det, (f"median of {det.get('pillars', 0)} pillars (outer edge of the bright rim), spread "
                 f"{det.get('spread', 1.0):.1%}"), det.get("spread", 1.0) < 0.03)
     if challenge_id == "um-pic-grating-duty":
