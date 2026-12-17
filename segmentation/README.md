@@ -3,7 +3,7 @@
 Labels every pixel of a virtual-SEM image with the structure it belongs to, so the pipeline can find what to measure.
 It is meant to find features; the measured number should still come from a sub-pixel edge fit.
 
-**State (2026-12-16):** there is a trial model for **soimems only** (table below). Recordings, masks and training code for
+**State (2026-12-17):** a SegFormer-B1 model (`--arch segformer`, 55 MB) covers all four specimens: seed-7 mean IOU soimems 0.865, asic 0.656, photonic 0.783, metalens 0.955 ([SAM_LOG](../docs/SAM_LOG.md) entry 24). The SAM trial below is **soimems only**. Recordings, masks and training code for
 all four specimens are ready; the full model still has to be trained: see [TRAINING.md](TRAINING.md).
 
 | Number in mask | Class | Score on unseen seed 7 (IOU, 1.0 = perfect) |
