@@ -46,7 +46,7 @@ def test_app_renders_example_headless(monkeypatch):
     at = AppTest.from_file(str(APP), default_timeout=30)
     at.run()
     assert not at.exception, at.exception
-    assert any("settings changed" in m.label for m in at.metric)
+    assert any("allowed settings changes" in m.value for m in at.markdown)
 
 
 # ---- experimenter front end ------------------------------------------------------------------------------
@@ -198,11 +198,11 @@ def test_app_renders_history_and_run_panel(monkeypatch, tmp_path):
     at = AppTest.from_file(str(APP), default_timeout=30)
     at.run()
     assert not at.exception, at.exception
-    assert any(b.label == "Run" for b in at.sidebar.button)
+    assert any(b.label == "Start run" for b in at.sidebar.button)
     assert at.sidebar.selectbox[0].value == "um-lens-diameter"
     assert {r.label for r in at.sidebar.radio} == {"3 · Microscope", "4 · Who drives"}
-    assert {b.label for b in at.sidebar.button} == {"Run", "Test ×4"}
-    assert any(m.label == "answer" for m in at.metric)
+    assert {b.label for b in at.sidebar.button} == {"Start run", "Test on 4 samples"}
+    assert [m.label for m in at.metric] == ["Answer"]  # one primary number, the rest in sentences
     for view in ("History", "Learn"):
         at.session_state["view"] = view
         at.run()
@@ -310,3 +310,49 @@ def test_history_row_carries_the_test_batch(tmp_path):
     run = _write_trace(tmp_path / "20261217-100000-um-lens-diameter", [_ev(0, "align", "probe")])
     data.write_launch(run.parent, challenge="um-lens-diameter", seed=1, source="fake", mode="scripted", batch="b7")
     assert data.history(tmp_path)[0]["batch"] == "b7"
+
+
+def test_runs_are_listed_before_newer_benchmark_cases(tmp_path):
+    import os
+    run = _write_trace(tmp_path / "20261217-100000-um-lens-diameter", [_ev(0, "align", "probe")])
+    case = _write_trace(tmp_path / "harness-x" / "um-asic-pad-s1-fake" / "measure", [_ev(0, "measure", "result")])
+    os.utime(run, (1, 1))  # the harness case is newer, yet the page must open on the experiment
+    found = data.list_traces(tmp_path)
+    assert found.index(run) < found.index(case)
+    assert found[-1] == data.EXAMPLE
+
+
+def test_pct_text_is_blank_when_unknown():
+    assert data.pct_text(None) == "" and data.pct_text(float("nan")) == ""
+    assert data.pct_text(1.194) == "+1.19" and data.pct_text(-0.3) == "-0.30"
+    assert data.pct_text(3.531, signed=False) == "3.53"
+
+
+# ---- visual system ---------------------------------------------------------------------------------------
+LIGHT_BG, DARK_BG = "#ffffff", "#171614"  # Streamlit's light and dark backgrounds
+
+
+def test_accent_and_step_colours_meet_contrast_on_both_themes():
+    assert data.contrast_ratio("#ffffff", data.ACCENT) >= 4.5  # button label on the accent
+    for colour in [data.ACCENT, *(c for c, _ in data.STEP_STYLE.values())]:
+        assert data.contrast_ratio(colour, LIGHT_BG) >= 3.0, colour  # WCAG 1.4.11 for graphics
+        assert data.contrast_ratio(colour, DARK_BG) >= 3.0, colour
+    styles = [data.STEP_STYLE[m] for m in ("align", "locate", "measure", "orchestrator")]
+    assert len(set(styles)) == len(styles)  # each step of a scripted run looks different, not by colour alone
+    assert len({shape for _, shape in styles}) == len(styles)
+
+
+def test_streamlit_config_uses_the_same_accent():
+    cfg = (APP.parents[3] / ".streamlit" / "config.toml").read_text()
+    assert cfg.count(f'primaryColor = "{data.ACCENT}"') == 2  # [theme.light] and [theme.dark]
+
+
+@pytest.mark.parametrize("value,want", [(2.16e-10, "2.16 × 10⁻¹⁰ C"), (1.4e-11, "1.4 × 10⁻¹¹ C"), (0.0, "0 C"),
+                                        (9.996e-10, "1 × 10⁻⁹ C"), (float("nan"), "not known")])
+def test_format_sci(value, want):
+    assert data.format_sci(value, "C") == want
+
+
+def test_no_em_dashes_in_dashboard_copy():
+    for f in (APP, APP.with_name("data.py")):
+        assert "\u2014" not in f.read_text(), f
