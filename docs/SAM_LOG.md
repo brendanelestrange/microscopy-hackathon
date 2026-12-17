@@ -3,7 +3,7 @@
 A record of what was actually done, in order, with enough detail to explain or repeat it.
 Ideas that were only discussed are not listed. Owner: Varrun Prakash.
 
-**Status (2026-12-16):** the soimems trial model was tested on sandbox images recorded with the four MEMS challenges' tilt, rotation and beam settings. It finds bodies, anchors and fingers well; it mixes up the two finger types, which a simple touch rule mostly fixes. The other three specimens have no training data yet.
+**Status (2026-12-17):** a SegFormer-B1 model covers all four specimens (entry 24). Earlier status (2026-12-16): the soimems trial model was tested on sandbox images recorded with the four MEMS challenges' tilt, rotation and beam settings. It finds bodies, anchors and fingers well; it mixes up the two finger types, which a simple touch rule mostly fixes. The other three specimens have no training data yet.
 
 ## Background
 
@@ -391,6 +391,42 @@ The full training will be done by Brendan on a GPU: instructions in `segmentatio
   Mean score on seed 6 (24 frames) was 0.139, 0.161 and 0.158 at steps 60, 120 and 165. The model outlines the right shapes on
   all four specimens but mostly gives them the wrong class. Far too short to judge the final quality: the trial took 5,892
   steps for one specimen. This run only shows that the code works.
+
+### 24. SegFormer-B1 instead of SAM, all four specimens (2026-12-16/17, Brendan)
+
+**Why.** SAM ViT-B is a 96M-parameter model built to outline one prompted object; here it is used to give every pixel a
+class, and its masks are 1/4 of the image size. SegFormer (Xie et al., NeurIPS 2021) is built for exactly that, with 14M
+parameters and an ImageNet-trained encoder. Same frames, loss, validation, checkpoints and supervisor: only the model differs
+(`--arch segformer`; needs `transformers` in the `microsam` env, 5.27.1 used).
+
+**Speed on an Apple M4 Pro (24 GB):** SAM 1.86 s/step, SegFormer 0.32 s/step (5.2-5.8 GB). Batches above 1 fail in the
+backward pass on MPS (PyTorch 2.10), so the code refuses them there.
+
+**Run `segformer`.** Batch 1, lr 6e-5 (10x for the new decoder), constant; validation every 1,000 steps on 144 seed-6
+frames; 480 minutes in two parts (240 + 240), 80,124 steps, no restarts. Checkpoint picked on seed 6: step 77,000 (0.869).
+Mean of the seed-6 checks per 10,000 steps: 0.74 (20-30k), 0.78, 0.81, 0.83, 0.82, 0.83 (70-80k): flat after about 50k.
+
+**Test on seed 7** (60 generated frames per specimen, scored once, `evaluate.py`; nothing was chosen by it):
+
+| Specimen | Mean IOU | Classes | Frames below 0.75 |
+|---|---|---|---|
+| soimems | 0.865 | moving finger 0.80, fixed finger 0.77, anchor 0.91, body 0.98 | 7 of 60 |
+| asic | 0.656 | bond pad 0.96, open window 0.72, M4 0.70, M3 0.68, M2 0.60, **M1 0.28** | 27 of 60 |
+| photonic | 0.783 | nitride 0.90, cladding window 0.85, heater 0.75, grating 0.71, spiral 0.70 | 12 of 60 |
+| metalens | 0.955 | lens 0.98, test lattice 0.93 | 2 of 60 |
+
+**Against the soimems trial (SAM), same 60 seed-7 frames:** 0.865 vs 0.812; fingers 0.80 / 0.77 vs 0.65 / 0.67. Finger-type
+mix-ups fell from 15.6 % / 10.6 % of finger pixels to 4.7 % / 5.8 %. SAM is still better on anchors (0.95 vs 0.91) and on
+the noisiest frames of seed 6. On seed 6 (60 frames, used to pick both checkpoints) the step-40k model scored 0.905 vs 0.890.
+
+**Weak spots.** M1 band: 40 % of its pixels called background, 18 % M3 (both run sideways). The bands sit in the same place
+on every recorded seed (entry 20), so choosing M1-M4 by stage position may be more reliable than the model. Severe frames:
+0.44 (asic) to 0.90 (metalens).
+
+**Not done.** No test on real challenge-start images (misaligned, tilted, 1.5 kV), no inference-time measurement inside the
+pipeline, and the uv environment that runs the pipeline has no PyTorch.
+
+Model: `runs/sam/models/segformer/best.pt` (55 MB) on Brendan's Mac.
 
 ## Where things are
 

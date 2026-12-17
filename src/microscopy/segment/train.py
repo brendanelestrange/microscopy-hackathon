@@ -1,6 +1,10 @@
-"""Fine-tune Meta's original SAM (ViT-B) to label every pixel with a class. Runs in the `microsam` conda environment.
+"""Fine-tune a model to label every pixel with a class. Runs in the `microsam` conda environment.
+
+Two models: Meta's original SAM ViT-B (default, 96M parameters, masks at 1/4 size scaled up) or SegFormer-B1
+(`--arch segformer`, 14M parameters, ImageNet-trained encoder, about 7x faster per step on an M4 Pro; needs `transformers`).
 
     PYTHONPATH=src python -m microscopy.segment.train --name full --minutes 480        # all four specimens, one model
+    ... --arch segformer --name segformer      # the smaller model
     ... --specimen photonic                    # only one (or several) of them
     ... --steps 30 --name speed-test           # short timed test
     ... --freeze-encoder                       # lighter: train only the small decoder parts
@@ -31,6 +35,9 @@ from microscopy.segment.crops import LEVELS, load_sources, make_frame
 from microscopy.segment.geometry import overlay
 
 MODEL = "vit_b"
+ARCHES = ("sam", "segformer")
+SEGFORMER = "nvidia/mit-b1"  # ImageNet-trained encoder; the decoder starts fresh
+LR = {"sam": 1e-5, "segformer": 6e-5}  # the micro_sam paper's and the SegFormer paper's values
 SPECIMENS = ("soimems", "asic", "photonic", "metalens")
 PATCH = (768, 1024)  # whole frames: telling finger types apart needs the surroundings
 
@@ -105,7 +112,37 @@ class Frames(Dataset):
         return to_tensor(img), torch.from_numpy(lut[mask]), i % len(LEVELS), k
 
 
-def build_model(n_classes: int, device: str, freeze_encoder: bool):
+class SegFormer(torch.nn.Module):
+    """SegFormer (Xie et al., NeurIPS 2021): a transformer encoder at four scales plus a small all-MLP decoder.
+
+    Takes the same 0..255 3-channel input as SAM and gives class scores at full size (the decoder's are 1/4 size).
+    """
+
+    def __init__(self, n_classes: int, backbone: str = SEGFORMER, pretrained: bool = True):
+        super().__init__()
+        from transformers import SegformerConfig, SegformerForSemanticSegmentation
+        from transformers.utils import logging
+
+        logging.set_verbosity_error()  # "decode_head newly initialised" is expected
+        self.backbone = backbone
+        self.net = (SegformerForSemanticSegmentation.from_pretrained(backbone, num_labels=n_classes) if pretrained
+                    else SegformerForSemanticSegmentation(SegformerConfig.from_pretrained(backbone, num_labels=n_classes)))
+        self.register_buffer("mean", torch.tensor([0.485, 0.456, 0.406])[:, None, None] * 255, persistent=False)
+        self.register_buffer("std", torch.tensor([0.229, 0.224, 0.225])[:, None, None] * 255, persistent=False)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        scores = self.net(pixel_values=(x - self.mean) / self.std).logits
+        return torch.nn.functional.interpolate(scores, size=tuple(x.shape[-2:]), mode="bilinear", align_corners=False)
+
+
+def build_model(n_classes: int, device: str, freeze_encoder: bool, arch: str = "sam", backbone: str = SEGFORMER,
+                pretrained: bool = True):
+    """pretrained=False skips downloading SegFormer weights (when a checkpoint will overwrite them anyway)."""
+    if arch == "segformer":
+        model = SegFormer(n_classes, backbone, pretrained).to(device)
+        for w in model.net.segformer.parameters() if freeze_encoder else ():
+            w.requires_grad = False
+        return model
     from micro_sam.training import get_trainable_sam_model
 
     # n_classes mask outputs replace SAM's three; the mismatched output layers start fresh, the rest is original SAM
@@ -117,8 +154,18 @@ def build_model(n_classes: int, device: str, freeze_encoder: bool):
     return model
 
 
+def from_checkpoint(ck: dict, device: str):
+    """A trained model, ready to use, from a loaded checkpoint (older ones are all SAM)."""
+    model = build_model(len(ck["classes"]), device, freeze_encoder=True, arch=ck.get("arch", "sam"),
+                        backbone=ck.get("backbone", SEGFORMER), pretrained=False)
+    model.load_state_dict(ck["model"])
+    return model.eval()
+
+
 def forward(model, x: torch.Tensor) -> torch.Tensor:
     """Class scores, B x classes x H x W."""
+    if isinstance(model, SegFormer):
+        return model(x)
     size = tuple(x.shape[-2:])
     emb, inputs = model.image_embeddings_oft([{"image": im, "original_size": size} for im in x])
     return torch.cat([o["masks"] for o in model(inputs, emb, multimask_output=True)])
@@ -169,12 +216,18 @@ def main(argv=None) -> int:
     p.add_argument("--val-every", type=int, default=250)
     p.add_argument("--val-frames", type=int, default=48, help="shared out over specimens, seeds and 3 difficulty levels")
     p.add_argument("--batch", type=int, default=1)
-    p.add_argument("--lr", type=float, default=1e-5, help="the paper's value; new output layers use 10x")
+    p.add_argument("--arch", choices=ARCHES, default="sam")
+    p.add_argument("--backbone", default=SEGFORMER, help="segformer only: nvidia/mit-b0 ... mit-b5")
+    p.add_argument("--lr", type=float, help="default: the paper's value for the model (sam 1e-5, segformer 6e-5); "
+                                            "new output layers use 10x")
     p.add_argument("--freeze-encoder", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--workers", type=int, default=3)
     p.add_argument("--device", default=best_device())
     a = p.parse_args(argv)
+    a.lr = a.lr or LR[a.arch]
+    if a.arch == "segformer" and a.device == "mps" and a.batch > 1:
+        raise SystemExit("segformer on mps: --batch above 1 fails in the backward pass (PyTorch 2.10); use --batch 1")
     for s in a.train_seeds + a.val_seeds:
         assert s % 5, "holdout seeds must never be used here"
     assert not set(a.train_seeds) & set(a.val_seeds)
@@ -188,12 +241,12 @@ def main(argv=None) -> int:
     train_loader = DataLoader(train, batch_size=a.batch, num_workers=a.workers, persistent_workers=a.workers > 0)
     val_loader = DataLoader(val, batch_size=1, num_workers=min(a.workers, 2))
 
-    model = build_model(len(names), a.device, a.freeze_encoder)
+    model = build_model(len(names), a.device, a.freeze_encoder, a.arch, a.backbone)
     model.train()
     fresh, old = [], []
     for n, w in model.named_parameters():
         if w.requires_grad:
-            (fresh if "output_hypernetworks" in n or "iou_prediction_head" in n or "iou_token" in n or "mask_tokens" in n
+            (fresh if "decode_head" in n or "output_hypernetworks" in n or "iou_prediction_head" in n or "iou_token" in n or "mask_tokens" in n
              else old).append(w)
     opt = torch.optim.AdamW([{"params": old, "lr": a.lr}, {"params": fresh, "lr": 10 * a.lr}], weight_decay=0.01)
     step, best, used, same = 0, -1.0, 0.0, True
@@ -202,7 +255,7 @@ def main(argv=None) -> int:
             continue
         try:
             ck = torch.load(path, map_location="cpu", weights_only=False)
-            same = ck["classes"] == classes
+            same = ck["classes"] == classes and ck.get("arch", "sam") == a.arch
             if not same:
                 break
             model.load_state_dict(ck["model"])
@@ -214,8 +267,8 @@ def main(argv=None) -> int:
         del ck
         break
     if a.resume and not same:
-        raise SystemExit(f"{out} holds a run with other classes: choose a new --name")
-    print(f"{sum(w.numel() for w in old + fresh) / 1e6:.1f}M trainable parameters, device {a.device}, "
+        raise SystemExit(f"{out} holds a run with other classes or another model: choose a new --name")
+    print(f"{a.arch}: {sum(w.numel() for w in old + fresh) / 1e6:.1f}M trainable parameters, lr {a.lr:g}, device {a.device}, "
           f"{' + '.join(per)}, {len(names)} classes, train seeds {a.train_seeds}, val seeds {a.val_seeds}, starting at step {step}", flush=True)
     log = (out / "log.jsonl").open("a")
     t0, t_step, losses, first = time.time(), time.time(), [], step
@@ -223,7 +276,7 @@ def main(argv=None) -> int:
 
     def save(path: Path, full: bool):
         ck = {"model": model.state_dict(), "step": step, "best": best, "minutes": minutes(), "classes": classes, "specimens": per,
-              "args": {k: str(v) for k, v in vars(a).items()}}
+              "arch": a.arch, "backbone": a.backbone, "args": {k: str(v) for k, v in vars(a).items()}}
         if full:
             ck["opt"] = opt.state_dict()
             if path.exists():

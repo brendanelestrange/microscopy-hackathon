@@ -22,16 +22,15 @@ from PIL import Image
 
 from microscopy.instrument.fixtures import load_u16
 from microscopy.segment.geometry import overlay
-from microscopy.segment.train import best_device, build_model, forward, label, to_tensor
+from microscopy.segment.train import best_device, forward, from_checkpoint, label, to_tensor
 
 
 def load(checkpoint: str | Path, device: str | None = None):
-    """(model, {class name: number}). Downloads the original SAM weights once, then fills in the trained ones."""
+    """(model, {class name: number}). SAM: downloads the original weights once, then fills in the trained ones."""
     ck = torch.load(checkpoint, map_location="cpu", weights_only=True)
-    model = build_model(len(ck["classes"]), device or best_device(), freeze_encoder=True)
-    model.load_state_dict(ck["model"])
+    model = from_checkpoint(ck, device or best_device())
     model.specimens = ck.get("specimens")  # {specimen: {class: number}}; the soimems trial model has none
-    return model.eval(), ck["classes"]
+    return model, ck["classes"]
 
 
 @torch.no_grad()

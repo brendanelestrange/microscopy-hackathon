@@ -3,6 +3,8 @@
 One SAM ViT-B (Meta's original weights, 96M parameters) is fine-tuned to label every pixel with one of 18 classes.
 Everything needed is in this branch, except the recordings, which are on the team's Google Drive (ask Varrun).
 
+**On ISAAC (Slurm):** see [isaac/README.md](isaac/README.md).
+
 **Tested so far:** on an Apple M5 only. The code picks an NVIDIA GPU by itself, but that has never been run. Please do the
 short test in step 3 first.
 
