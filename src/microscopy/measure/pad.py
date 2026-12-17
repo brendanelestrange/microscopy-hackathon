@@ -20,8 +20,8 @@ from scipy import ndimage
 
 FRAME_SEARCH_M = 10e-6  # the frame is about 3 um wide; look this far out from the opening
 MIN_FRAME_SNR = 4.0  # frame step / noise of the averaged profile
-FRAME_MIN_M, FRAME_MAX_M = 1.0e-6, 6.0e-6  # frame width on each side
-FRAME_MAX_DIFF_M = 1.5e-6  # left and right frame widths may differ by this much
+FRAME_MIN_M, FRAME_MAX_M = 1.0e-6, 8.0e-6  # frame width on each side (live: 3.6 to 5.6 um, seeds 3 and 4)
+FRAME_MAX_DIFF_M = 2.5e-6  # left and right frame widths may differ by this much (seed 4: 1.4 um)
 
 
 def crossing(p: np.ndarray, lo_idx: int, hi_idx: int, level: float) -> float:
@@ -73,7 +73,8 @@ def measure_pad(img: np.ndarray, pixel_m: float) -> tuple[float, dict]:
     span = bottom - top
     p = a[top + span // 4: bottom - span // 4].mean(axis=0)  # middle half of the pad
     n = len(p)
-    edge_bg = float(np.median(np.r_[p[: n // 20], p[-n // 20:]]))
+    # The field beside the pad. Take the brighter edge: an off-sample strip (live seed 4, rotated scan) is black.
+    edge_bg = max(float(np.median(p[: n // 20])), float(np.median(p[-n // 20:])))
     opening = float(np.percentile(p, 90))
     half = (edge_bg + opening) / 2
     inside = np.flatnonzero(ndimage.gaussian_filter1d(p, 2.0) > half)
@@ -90,7 +91,7 @@ def measure_pad(img: np.ndarray, pixel_m: float) -> tuple[float, dict]:
     if lf != rf:  # one side saw a frame, the other not: the two sides are not measuring the same thing
         details["why"] = "frame seen on one side only"
         return float("nan"), details
-    # A real frame is a narrow band of equal width on both sides (live: 2.9 and 3.5 um). Anything else is a wire,
+    # A real frame is a narrow band of equal width on both sides (live: 3.6 to 5.6 um). Anything else is a wire,
     # a neighbour or shading, and must not be added to the pad.
     if lf and not (all(FRAME_MIN_M <= f <= FRAME_MAX_M for f in frames_m)
                    and abs(frames_m[0] - frames_m[1]) <= FRAME_MAX_DIFF_M):

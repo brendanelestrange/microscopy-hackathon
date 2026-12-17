@@ -21,6 +21,7 @@ from scipy import ndimage, signal
 SKIP_TOP = 0.08  # the first rows can still show the previous settings
 STEEP = 0.4  # a wall's slope is at least this share of the steepest one in view
 MIN_TEETH = 3
+MAX_SPREAD = 0.03  # live: 0.2 to 0.3 % between teeth
 
 
 def _subpixel(d: np.ndarray, i: int) -> float:
@@ -79,5 +80,8 @@ def measure_duty(img: np.ndarray, pixel_m: float) -> tuple[float, dict]:
     r = raised_stripes(img, pixel_m)
     if "why" in r:
         return float("nan"), {**r, "teeth": r["count"]}
-    return r["width_px"] / r["pitch_px"], {"teeth": r["count"], "width_m": r["width_px"] * pixel_m,
+    duty = r["width_px"] / r["pitch_px"]
+    if r["spread"] > MAX_SPREAD or not 0.2 < duty < 0.8:  # live 4 um view, seed 4: fine marks taken for teeth, 0.07
+        return float("nan"), {"why": "teeth disagree or duty implausible", "teeth": r["count"], "spread": r["spread"]}
+    return duty, {"teeth": r["count"], "width_m": r["width_px"] * pixel_m,
                                            "pitch_m": r["pitch_px"] * pixel_m, "spread": r["spread"]}

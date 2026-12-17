@@ -79,6 +79,42 @@ def texture_profile(img: np.ndarray, pixel_m: float) -> np.ndarray:
     return 1.4826 * np.median(np.abs(hp - np.median(hp, axis=0)), axis=0)
 
 
+def upright(img: np.ndarray, block: int = 48) -> tuple[np.ndarray, float]:
+    """Shift each row sideways so that upright stripes stand straight; returns (image, largest shift in px).
+
+    Live seed 4 (M3, scan turned 90 degrees): the tracks leaned ~5 degrees and drift sheared the frame, 60+ px over its
+    height, far more than a track is wide, so column averages smeared the edges. Each block of rows is matched to the
+    block above it (a lag under half a period, so it cannot jump a track), and the lags are added up.
+    """
+    a = np.asarray(img, dtype=np.float64)
+    a = a - np.median(a, axis=1, keepdims=True)
+    n = len(a) // block
+    if n < 3:
+        return np.asarray(img, dtype=np.float64), 0.0
+    prof = [a[k * block:(k + 1) * block].mean(axis=0) for k in range(n)]
+    prof = [p - ndimage.gaussian_filter1d(p, 50) for p in prof]
+    ac = np.fft.irfft(np.abs(np.fft.rfft(prof[n // 2])) ** 2)
+    first_dip = int(np.argmax(np.diff(ac[1: len(ac) // 4]) > 0)) + 1  # the autocorrelation turns up at ~half a period
+    reach = max(first_dip, 2)
+    lags = [0.0]
+    for k in range(1, n):
+        c = np.fft.irfft(np.fft.rfft(prof[k]) * np.conj(np.fft.rfft(prof[k - 1])))
+        c = np.r_[c[-reach:], c[: reach + 1]]  # lags -reach .. +reach
+        i = int(np.argmax(c))
+        sub = 0.0
+        if 0 < i < len(c) - 1:
+            den = c[i - 1] - 2 * c[i] + c[i + 1]
+            sub = 0.5 * (c[i - 1] - c[i + 1]) / den if den else 0.0
+        lags.append(lags[-1] + (i - reach + sub))
+    lags = np.array(lags) - np.median(lags)
+    rows = np.arange(len(a))
+    shift = np.interp(rows, (np.arange(n) + 0.5) * block, lags)
+    cols = np.arange(a.shape[1], dtype=np.float64)
+    raw = np.asarray(img, dtype=np.float64)
+    out = np.array([np.interp(cols + shift[r], cols, raw[r]) for r in rows])
+    return out, float(np.max(np.abs(shift)))
+
+
 def measure_tracks(img: np.ndarray, pixel_m: float) -> tuple[float, dict]:
     """Track width [m] in a frame whose tracks stand upright. NaN if not measurable.
 
@@ -86,7 +122,9 @@ def measure_tracks(img: np.ndarray, pixel_m: float) -> tuple[float, dict]:
     and the bright rims sit on different sides of the brightness steps (live seed 3, M2 against M1/M3). The grain
     is there in every band.
     """
-    t = ndimage.gaussian_filter1d(texture_profile(img, pixel_m), 1.0)
+    img, lean = upright(img)
+    m = int(np.ceil(lean)) + 2
+    t = ndimage.gaussian_filter1d(texture_profile(img[:, m: img.shape[1] - m], pixel_m), 1.0)
     lo, hi = np.percentile(t, (10, 90))
     if hi < 1.5 * lo:
         return float("nan"), {"why": "no grainy tracks"}
@@ -105,5 +143,5 @@ def measure_tracks(img: np.ndarray, pixel_m: float) -> tuple[float, dict]:
     w = np.array(widths[:-1] if len(widths) > len(s_px) - 1 else widths)
     pitch = float(np.median(np.diff(s_px)))
     width = float(np.median(w))
-    return width * pixel_m, {"tracks": len(w), "pitch_m": pitch * pixel_m,
+    return width * pixel_m, {"tracks": len(w), "pitch_m": pitch * pixel_m, "lean_px": lean,
                              "spread": float(1.4826 * np.median(np.abs(w - width)) / width)}

@@ -191,3 +191,17 @@ def test_unclipped_frame_leaves_a_good_frame_alone():
     inst.c = {"contrast": 20.0, "brightness": 0.0}
     unclipped_frame(inst)
     assert inst.writes == 0
+
+
+# ---- the agent's one-frame tool -----------------------------------------------------------------------------------
+def test_measure_feature_uses_the_challenge_method_then_falls_back():
+    from microscopy import challenges
+    from microscopy.measure import measure_feature
+
+    spec = challenges.spec("um-asic-pad")
+    img, px = live("s3_pad_fov150_rows300-460")
+    m = measure_feature(img, {"pixel": px}, spec)
+    assert m.method == "um-asic-pad" and m.value == pytest.approx(81.9e-6, rel=0.004)
+    flat = np.full((768, 1024), 30000, dtype=np.uint16)
+    m = measure_feature(flat, {"pixel": px}, spec)
+    assert m.method != "um-asic-pad" and "dedicated_method_failed" in m.details
