@@ -35,5 +35,34 @@ focus: after align + locate it was 18-538 um off, which blurs a 0.5 um lattice a
 checks the lattice peak first and, if weak, focuses on edge strength at a 60 um view (150 um steps) before the
 15 um ladder. The SNR bar (1e5) is calibrated on the fake only.
 
-Not built yet: the other 12 challenges (strategies in `strategy/challenges/`). `measure.solve` returns no answer for
+## Packages 4-5: ASIC pad and M1-M4 tracks
+
+| challenge | main, on target | this branch, on target | main, full pipeline | this branch, full pipeline |
+|---|---|---|---|---|
+| um-asic-pad | 891 | **970** | 740 | **763** |
+| um-asic-m1-width | 0 | **845** | 0 | **661** |
+| um-asic-m2-width | 0 | **803** | 0 | **658** |
+| um-asic-m3-width | 0 | **620** | 0 | **515** |
+| um-asic-m4-width | 0 | **813** | 0 | **678** |
+| **total / 5000** | **891** | **4051** | **740** | **3275** |
+
+- Pad: strip edge fits (erf step + rim) on all four sides, a line per side, opposite-line distance. Error <= 0.03 %.
+- Tracks: find every bright band at a 60 um view, group equal widths into steps, take the N-th from the left,
+  centre it, zoom to ~40 px across, fit a blurred box whose rims end at the edges (edges.fit_box). If the fitted
+  blur exceeds 2 x tolerance x width, tune focus (+-40 um) then stigY (+-0.2) on a sigma^2 parabola. Main's
+  align left stigY up to 0.34 off, ~10 px of blur at the M1 view that focus cannot remove.
+- Known gap: M3 seeds 2 and 3 read -3.5 % (tolerance 2.5 %) even with no blur. The fake draws them exactly
+  (mask area = truth); the fit's error there is about one fake layer pixel and its cause is not found.
+- The fake is not the live layout: live tracks form a 5-step staircase with many tracks per step, M1/M3
+  horizontal, and the pad has a faint buried metal ring. The solvers handle both orientations and measure the
+  outermost edge, but the strategies' live identity checks (rim survey, T0/T3) still need sandbox time.
+
+## All 9 built challenges
+
+| | main | this branch |
+|---|---|---|
+| on target / 9000 | 4360 | **7926** |
+| full pipeline / 9000 | 3180 | **6347** |
+
+Not built yet: the other 7 challenges (strategies in `strategy/challenges/`). `measure.solve` returns no answer for
 them and the orchestrator submits its placeholder.

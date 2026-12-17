@@ -1,11 +1,13 @@
 """Measure: one value in SI units, built from strategy/PLAYBOOK.md and strategy/challenges/*.md.
 
-Implemented (the four highest points-per-hour challenges in strategy/README.md):
+Implemented (build-order packages 1-5 in strategy/README.md):
     um-mems-pitch         4-edge comb fit over the whole comb in view         (strategy um-mems-pitch.md)
     um-pic-grating-pitch  anti-harmonic period + comb fit + Fourier check     (strategy um-pic-grating-pitch.md)
     um-lens-period        2-D lattice basis, ML frequency + projection comb   (strategy um-lens-period.md)
     um-lens-diameter      720 rim rays, erf fit with inside slope, circle fit (strategy um-lens-diameter.md)
-The other 12 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
+    um-asic-pad           strip edge fits on 4 sides, line per side           (asic.py, strategy um-asic-pad.md)
+    um-asic-m1..m4-width  N-th step of tracks from the left, rim-box fit      (asic.py, strategy um-asic-mN-width.md)
+The other 7 challenges are not built yet: solve() returns no answer for them and the orchestrator submits its
 placeholder (FALLBACK_VALUE), which scores 0 like no answer.
 
 Every solver ends in the same policy (PLAYBOOK section 9): always return a value; gates only set confidence.
@@ -293,7 +295,7 @@ def _texture_box(img: np.ndarray) -> tuple[slice, slice] | None:
     return sl[0], sl[1]
 
 
-def _centre_on_box(inst: Instrument, box: tuple[slice, slice], ro: dict, what: str) -> bool:
+def _centre_on_box(inst: Instrument, box: tuple[slice, slice], ro: dict, what: str, dead_frac: float = 0.1) -> bool:
     """Move the stage so the box centre sits at the frame centre (srot = rot = tilt = 0 only)."""
     ctl = _controls(inst)
     if not all(abs(float(ctl.get(k, 0.0))) < 1e-6 for k in ("srot", "rot", "tilt")):
@@ -301,7 +303,7 @@ def _centre_on_box(inst: Instrument, box: tuple[slice, slice], ro: dict, what: s
     p = _pixel(ro)
     u = (box[1].start + box[1].stop) / 2
     v = (box[0].start + box[0].stop) / 2
-    if abs(u - 511.5) < 0.1 * 1024 and abs(v - 383.5) < 0.1 * 768:
+    if abs(u - 511.5) <= dead_frac * 1024 and abs(v - 383.5) <= dead_frac * 768:
         return False
     _set(inst, what, stageX=float(ctl["stageX"]) - (u - 511.5) * p, stageY=float(ctl["stageY"]) - (v - 383.5) * p)
     return True
@@ -592,7 +594,20 @@ def solve_lens_diameter(inst: Instrument) -> Result:
     return Result({"value": value}, g.confidence, why, debug={"frames": frames, "D0": D0, "gates": g.passed})
 
 
+def _asic(name: str):
+    from microscopy.measure import asic
+
+    if name == "pad":
+        return asic.solve_pad
+    return lambda inst: asic.solve_track(inst, int(name))
+
+
 SOLVERS = {
+    "um-asic-pad": _asic("pad"),
+    "um-asic-m1-width": _asic("1"),
+    "um-asic-m2-width": _asic("2"),
+    "um-asic-m3-width": _asic("3"),
+    "um-asic-m4-width": _asic("4"),
     "um-mems-pitch": solve_mems_pitch,
     "um-pic-grating-pitch": solve_grating_pitch,
     "um-lens-period": solve_lens_period,

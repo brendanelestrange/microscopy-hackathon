@@ -9,7 +9,7 @@ from scipy import ndimage
 from microscopy import challenges, measure
 from microscopy.harness import truth
 from microscopy.instrument.fake import FakeInstrument
-from microscopy.measure import disc, lattice, opm
+from microscopy.measure import asic, disc, edges, lattice, opm
 
 RNG = np.random.default_rng(0)
 
@@ -72,7 +72,8 @@ def test_disc_radius_with_edge_rim():
     assert abs(d.r / r_true - 1) < 2e-3
 
 
-@pytest.mark.parametrize("cid", ["um-mems-pitch", "um-pic-grating-pitch", "um-lens-period", "um-lens-diameter"])
+@pytest.mark.parametrize("cid", ["um-mems-pitch", "um-pic-grating-pitch", "um-lens-period", "um-lens-diameter",
+                                 "um-asic-pad", "um-asic-m4-width"])
 def test_solve_on_fake_target_within_tolerance(cid):
     inst = FakeInstrument.for_challenge(cid, 1)
     truth.make_aligned(inst)
@@ -84,6 +85,26 @@ def test_solve_on_fake_target_within_tolerance(cid):
 
 
 def test_unbuilt_challenge_returns_no_answer():
-    inst = FakeInstrument.for_challenge("um-asic-pad", 1)
-    res = measure.solve(inst, challenges.briefing("um-asic-pad"))
+    inst = FakeInstrument.for_challenge("um-mems-width", 1)
+    res = measure.solve(inst, challenges.briefing("um-mems-width"))
     assert res.answer == {} and res.confidence == 0.0
+
+
+def test_fit_box_recovers_width_through_blur_and_inside_rims():
+    s = np.arange(0, 200, dtype=float)
+    # blur 1 px: within 0.3 px; blur equal to the rim width: within 0.5 px. Blur 2x the rim width: rim and edge start to trade off (~1.5 %),
+    # which is why solve_track sharpens when blur exceeds 2 x tolerance x width.
+    for sig, lim in ((1.0, 0.3), (3.0, 0.5), (6.0, 0.02 * 60.8)):
+        v = edges.box_model(s, 100.0, 300.0, 70.3, 131.1, sig, 0.6, 0.6, 3.0) + RNG.normal(0, 2.0, s.size)
+        fit = edges.fit_box(s, v, 72.0, 128.0)
+        assert fit.ok and abs(fit.width - 60.8) < lim
+
+
+def test_square_pad_side_from_strip_fits():
+    yy, xx = np.indices((768, 1024), dtype=float)
+    side = 401.7
+    d = np.maximum(np.abs(xx - 515.2), np.abs(yy - 380.6)) - side / 2
+    img = np.clip(0.5 - d, 0, 1) * 30000 + 8000
+    img = ndimage.gaussian_filter(img, 1.5) + RNG.normal(0, 300, img.shape)
+    out = asic.pad_frame(img, 1e-7)
+    assert out["ok"] and abs(out["side_px"] / side - 1) < 2e-3
