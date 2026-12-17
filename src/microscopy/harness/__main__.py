@@ -43,6 +43,13 @@ def fmt(v) -> str:
     return str(v)
 
 
+def pct(v, sign: bool = True) -> str:
+    """Fraction as a percent ('+12.3 %'), or '-' if missing/non-finite."""
+    if not isinstance(v, (int, float)) or not math.isfinite(v):
+        return "-"
+    return f"{100 * v:+.1f} %" if sign else f"{100 * v:.0f} %"
+
+
 def _delta(a, b) -> str:
     """Signed delta between two floats, or '-' if either is missing/non-finite."""
     if a is None or b is None:
@@ -71,14 +78,19 @@ def summary_md(summary: dict, args) -> str:
                              f"mean confidence={cal['mean_conf']:.2f}")
             # Per-challenge breakdown: tells you which of the 16 are passing, not just the aggregate
             per_ch = e.get("expected_score_per_challenge", {})
+            signed = e.get("signed_error_per_challenge", {})
             if per_ch:
                 lines.append("")
-                lines.append("### Per-challenge expected scores")
+                lines.append("### Per-challenge expected scores and signed error")
                 lines.append("")
-                lines.append("| challenge | expected score |")
-                lines.append("|---|---|")
+                lines.append("Signed error = (measured - true) / true. n counts cases with a known true value.")
+                lines.append("")
+                lines.append("| challenge | expected score | n | mean signed error | min | max | tolerance |")
+                lines.append("|---|---|---|---|---|---|---|")
                 for cid, s in sorted(per_ch.items()):
-                    lines.append(f"| {cid} | {fmt(s)} |")
+                    se = signed.get(cid, {})
+                    lines.append(f"| {cid} | {fmt(s)} | {se.get('n', 0)} | {pct(se.get('mean'))} | {pct(se.get('min'))} "
+                                 f"| {pct(se.get('max'))} | {pct(challenges.spec(cid).tolerance, sign=False)} |")
         lines.append("")
     return "\n".join(lines)
 
@@ -116,6 +128,16 @@ def compare_md(dir_a: Path, dir_b: Path) -> str:
                 for cid in all_cids:
                     va, vb = pca.get(cid), pcb.get(cid)
                     lines.append(f"| {cid} | {fmt(va)} | {fmt(vb)} | {_delta(va, vb)} |")
+            sea = ea.get("signed_error_per_challenge", {})
+            seb = eb.get("signed_error_per_challenge", {})
+            if sea or seb:
+                lines.append("")
+                lines.append("### Per-challenge mean signed error, (measured - true) / true")
+                lines.append("")
+                lines.append("| challenge | before | after |")
+                lines.append("|---|---|---|")
+                for cid in sorted(set(sea) | set(seb)):
+                    lines.append(f"| {cid} | {pct(sea.get(cid, {}).get('mean'))} | {pct(seb.get(cid, {}).get('mean'))} |")
         lines.append("")
     return "\n".join(lines)
 
