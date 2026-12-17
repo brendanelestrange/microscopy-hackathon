@@ -1,0 +1,3 @@
+  claude-fable-5-2: {'in': 177425, 'out': 127316, 'cache_read': 56112, 'cache_write': 56110} -> $7.08
+  claude-opus-5-5: {'in': 545289, 'out': 1005178, 'cache_read': 1729614, 'cache_write': 55794} -> $22.91
+  total: $29.99
