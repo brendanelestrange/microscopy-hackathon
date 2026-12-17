@@ -1,121 +1,130 @@
-"""MEMS comb: finger pitch, width and gap from one image, best taken with UPRIGHT fingers (scan rotated 90 degrees).
+"""MEMS comb finger width and narrow gap (strategies um-mems-width.md, um-mems-gap.md; build-order package 6).
 
-WHY upright: the beam scans left to right, so each row crosses every finger within a fraction of a millisecond and
-slow drift cannot stretch the spacing. The autofocus also needs upright edges.
+Find and centre the comb and read its period P exactly as um-mems-pitch does, zoom to about 4 periods, then fit
+every interior finger (one with a neighbour on both sides) with the shared rim-box model (edges.fit_box: blur
+fitted, rims end at the edges, so each edge is the gap-facing side of its rim: the strategies' E_out*).
 
-HOW:
-1. Average a strip of rows into one brightness profile: noise drops, the edges stay.
-2. Find the thin bright line along every finger edge. Brightness inside fingers and gaps is NOT used (see _from_rims).
-3. Moving and fixed fingers alternate, so the same edge of the next finger of one kind is four lines further on:
-   that distance is the pitch. Fingers are the evenly wide intervals, gaps the uneven ones.
-4. Repeat for several strips. Their median is the answer, and how well they agree is the error estimate.
+    width = median of all finger widths            (both finger types; the fake draws them equal)
+    gap   = min(median of even gaps, median of odd gaps)   (gaps alternate g_a, g_b: the strategy's min(g_a, g_b))
+
+No moving/fixed classifier is needed for either value, as the gap strategy notes.
 """
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
-from scipy import ndimage, signal
+from scipy import ndimage
 
-STRIPS = 8
-MIN_BAR_M, MAX_BAR_M = 1.0e-6, 8.0e-6  # fingers are about 3.4 um wide; margins for other layouts
-
-
-def _edge(slope: np.ndarray, near: float, reach: int, rising: bool) -> float:
-    """Sub-pixel position of the steepest change of the wanted direction within `reach` of `near`."""
-    s = slope if rising else -slope
-    lo, hi = max(int(near) - reach, 1), min(int(near) + reach + 1, len(s) - 1)
-    if hi <= lo:
-        return float("nan")
-    i = lo + int(np.argmax(s[lo:hi]))
-    a, b, c = s[i - 1], s[i], s[i + 1]
-    bend = a - 2 * b + c
-    return float(i + (0.5 * (a - c) / bend if bend < 0 else 0.0))
+from microscopy import trace
+from microscopy.instrument import Instrument
+from microscopy.measure import edges, opm, sharpen
+from microscopy.types import Result
 
 
-def bars(profile: np.ndarray, pixel_m: float) -> np.ndarray:
-    """(n, 2) left and right edge in pixels of every complete bright bar."""
-    wide = ndimage.gaussian_filter1d(profile, max(0.35e-6 / pixel_m, 1.0))  # hides the bright rims: solid bars
-    dark, bright = np.percentile(wide, (5, 95))
-    on = np.r_[0, (wide > (dark + bright) / 2).astype(int), 0]
-    starts, ends = np.flatnonzero(np.diff(on) == 1), np.flatnonzero(np.diff(on) == -1)
-    slope = ndimage.gaussian_filter1d(profile, max(0.04e-6 / pixel_m, 1.0), order=1)
-    reach = max(round(0.5e-6 / pixel_m), 2)
-    out = [(_edge(slope, s, reach, True), _edge(slope, e, reach, False)) for s, e in zip(starts, ends, strict=True)
-           if s > reach and e < len(profile) - reach and MIN_BAR_M < (e - s) * pixel_m < MAX_BAR_M]
-    return np.array(out, float).reshape(-1, 2)
+def _api():
+    from microscopy import measure as m
+
+    return m
 
 
-def rims(profile: np.ndarray, pixel_m: float) -> np.ndarray:
-    """Positions (px) of the thin bright lines that mark every finger edge on real images."""
-    fine = ndimage.gaussian_filter1d(profile, max(0.06e-6 / pixel_m, 1.0))
-    ridge = fine - ndimage.median_filter(fine, round(1.2e-6 / pixel_m) | 1)  # keeps thin lines, drops wide bars
-    noise = 1.4826 * float(np.median(np.abs(ridge - np.median(ridge))))
-    top = float(np.percentile(ridge, 99))
-    peaks, _ = signal.find_peaks(ridge, height=max(0.3 * top, 5 * noise), distance=max(round(0.5e-6 / pixel_m), 1))
-    return np.array([i + 0.5 * (ridge[i - 1] - ridge[i + 1]) / (ridge[i - 1] - 2 * ridge[i] + ridge[i + 1]) for i in peaks])
+def _tolerance(cid: str) -> float:
+    from microscopy import challenges
+
+    return float(challenges.spec_for(challenges.briefing(cid)).tolerance)
 
 
-def _from_rims(profile: np.ndarray, pixel_m: float) -> dict[str, float]:
-    """Measure from the edge lines alone. Brightness cannot tell a finger from a gap: live, every image darkened the
-    fingers a little, until they were darker than the gaps. The spacing can: all fingers are equally wide, while the
-    gaps alternate between narrow and wide.
-    """
-    r = rims(profile, pixel_m)
-    out: dict[str, float] = {}
-    if len(r) < 5:  # finger, gap, finger, gap: the shortest stretch that shows the pattern
-        return out
-    periods = r[4:] - r[:-4]  # four lines further on is the same edge of the next finger of the same kind
-    out["pitch"] = float(np.median(periods))
-    if len(periods) > 1 and np.ptp(periods) > 0.03 * out["pitch"]:
-        return {}  # a line was missed or invented: the counting below would be wrong
-    d = np.diff(r)
-    uneven = [abs(np.median(d[k::4]) - np.median(d[k + 2 :: 4])) / out["pitch"] for k in (0, 1)]
-    first = int(np.argmin(uneven))  # intervals first, first + 2, ... are fingers
-    if abs(uneven[0] - uneven[1]) < 0.03:
-        return out  # both kinds look even: not safe to say which are the fingers
-    # The line itself is part of the finger, so the edge is its OUTER side.
-    slope = ndimage.gaussian_filter1d(profile, max(0.04e-6 / pixel_m, 1.0), order=1)
-    reach = max(round(0.2e-6 / pixel_m), 2)
-    fingers = np.array([(_edge(slope, r[i] - reach, reach, True), _edge(slope, r[i + 1] + reach, reach, False))
-                        for i in range(first, len(r) - 1, 2)])
-    out["width"] = float(np.median(fingers[:, 1] - fingers[:, 0]))
-    gaps = fingers[1:, 0] - fingers[:-1, 1]
-    if len(gaps) >= 2:
-        out["gap"] = float(min(np.median(gaps[::2]), np.median(gaps[1::2])))
+def comb_frame(img: np.ndarray, pixel: float, quantity: str) -> dict:
+    m = _api()
+    a = opm.as_float(img)
+    phi, _ = opm.line_angle(a, 6, 600)
+    band = m._band_rows(a, phi, 50.0)
+    f = opm.sheared_profile(a, phi, band, reducer=np.median)
+    g = ndimage.gaussian_filter1d(f, 2.0)
+    lo, hi = np.percentile(g, 10), np.percentile(g, 90)
+    on = g > (lo + hi) / 2
+    d = np.diff(on.astype(int))
+    starts, stops = list(np.flatnonzero(d == 1) + 1), list(np.flatnonzero(d == -1) + 1)
+    if on[0]:
+        stops = stops[1:]  # a finger cut by the left border
+    runs = [(s0, s1) for s0, s1 in zip(starts, stops, strict=False) if s1 - s0 >= 4]
+    if len(runs) < 5:
+        return {"ok": False, "why": f"{len(runs)} fingers"}
+    fits = []
+    for i in range(1, len(runs) - 1):  # interior fingers: window from mid-gap to mid-gap
+        w0 = (runs[i - 1][1] + runs[i][0]) // 2
+        w1 = (runs[i][1] + runs[i + 1][0]) // 2 + 1
+        s = np.arange(w0, w1, dtype=float)
+        fit = edges.fit_box(s, f[w0:w1], float(runs[i][0]), float(runs[i][1]))
+        fits.append(fit if fit.ok else None)
+    good = [q for q in fits if q is not None]
+    if len(good) < 3:
+        return {"ok": False, "why": f"{len(good)} finger fits"}
+    cos = math.cos(phi)
+    widths = np.array([q.width for q in good]) * cos
+    gaps = [(fits[i + 1].e1 - fits[i].e2) * cos for i in range(len(fits) - 1)
+            if fits[i] is not None and fits[i + 1] is not None]
+    even, odd = gaps[0::2], gaps[1::2]
+    if not even or not odd:
+        return {"ok": False, "why": "fewer than 2 gaps of each kind"}
+    g_even, g_odd = float(np.median(even)), float(np.median(odd))
+    W = float(np.median(widths))
+    gap = min(g_even, g_odd)
+    out = {"ok": True, "width_px": W, "gap_px": gap, "gap_wide_px": max(g_even, g_odd),
+           "width_spread": float(np.std(widths) / W), "n_fingers": len(good), "sigma_px":
+           float(np.median([q.sigma for q in good])), "phi_deg": math.degrees(phi), "pixel": pixel,
+           "gap_spread": float(np.std(even if g_even <= g_odd else odd) / gap) if gap > 0 else math.inf,
+           "centres_px": [(q.e1 + q.e2) / 2 * cos if q is not None else math.nan for q in fits]}
+    out["W_px"] = W if quantity == "width" else gap  # the size the blur bar is set against
     return out
 
 
-def _from_bars(profile: np.ndarray, pixel_m: float) -> dict[str, float]:
-    """Measure from bright bars: for images without edge lines (the simulator)."""
-    b = bars(profile, pixel_m)
-    out = {}
-    if len(b) >= 1:
-        out["width"] = float(np.median(b[:, 1] - b[:, 0]))
-    if len(b) >= 2:
-        gaps = b[1:, 0] - b[:-1, 1]
-        out["gap"] = float(min(np.median(gaps[::2]), np.median(gaps[1::2]) if len(gaps) > 1 else np.inf))
-    if len(b) >= 3:
-        centres = b.mean(axis=1)
-        # Straight line through all centres: same spacing for both kinds, separate starting points.
-        n = np.arange(len(b))
-        a = np.c_[n / 2, n % 2 == 0, n % 2 == 1].astype(float)
-        out["pitch"] = float(np.linalg.lstsq(a, centres, rcond=None)[0][0])
-    return out
+def solve_comb(inst: Instrument, quantity: str) -> Result:
+    m = _api()
+    g = m.Gates()
+    cid = f"um-mems-{quantity}"
+    tol = _tolerance(cid)
+    hfw = m.FOV_M[cid]
+    m._set(inst, "full-comb view", mag=0.127 / hfw, res=m.RES, dwell=2e-6)
+    img, ro = m._frame(inst, "comb check frame")
+    box = m._texture_box(img)
+    if box is not None and m._centre_on_box(inst, box, ro, "centre the comb"):
+        img, ro = m._frame(inst, "centred comb frame")
+    img, ro = m._upright(inst, img, ro, 6, 400)
+    pm = m._mems_pitch_frame(img, m._pixel(ro))
+    P = pm["P_px"] * m._pixel(ro) if pm.get("ok") else 12e-6
+    # ~4 periods: 2-3 finger pairs either side of centre, fingers 40-90 px wide on the fake
+    hfw = float(np.clip(4 * P, 20e-6, 100e-6))
+    m._set(inst, "finger view", mag=0.127 / hfw, dwell=1.5e-6)
 
+    def frame_fn(im, px):
+        return comb_frame(im, px, quantity)
 
-def _one_strip(profile: np.ndarray, pixel_m: float) -> dict[str, float]:
-    return _from_rims(profile, pixel_m) or _from_bars(profile, pixel_m)
-
-
-def measure_comb(img: np.ndarray, pixel_m: float, quantity: str) -> tuple[float, float, int]:
-    """(value in metres, relative spread, strips used) for "pitch", "width" or "gap". NaN if not measurable."""
-    a = ndimage.median_filter(np.asarray(img, dtype=np.float32), size=(3, 1))  # removes charging streaks
-    # Lying fingers (the simulator's comb runs the other way from the real one): turn the image instead.
-    if np.std(ndimage.gaussian_filter1d(a.mean(axis=1), 2)) > np.std(ndimage.gaussian_filter1d(a.mean(axis=0), 2)):
-        a = a.T
-    found = [s[quantity] for rows in np.array_split(a, STRIPS) if quantity in (s := _one_strip(rows.mean(axis=0), pixel_m))]
-    if len(found) < STRIPS // 2:
-        return float("nan"), 1.0, len(found)
-    middle = float(np.median(found))
-    spread = 1.4826 * float(np.median(np.abs(np.array(found) - middle))) / middle
-    return middle * pixel_m, spread, len(found)
+    img, ro = m._frame(inst, "frame A")
+    fa = frame_fn(img, m._pixel(ro))
+    tuned, fa = sharpen.sharpen(inst, fa, frame_fn, tol)
+    img, ro = m._frame(inst, "frame B")
+    frames = [fa, frame_fn(img, m._pixel(ro))]
+    good = [f for f in frames if f.get("ok")]
+    key = "width_px" if quantity == "width" else "gap_px"
+    if not good:
+        return Result({}, 0.0, f"no finger fits ({frames[0].get('why')})", debug={"frames": frames, "P": P})
+    vals = [f[key] * f["pixel"] for f in good]
+    value = float(np.mean(vals))
+    f0 = good[0]
+    g.check("G4 fingers", f0["n_fingers"] >= 3)
+    g.check("G5 blur", f0["sigma_px"] <= max(3.0, 2 * tol * f0["W_px"]))
+    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
+    if quantity == "width":
+        g.check("G7 finger spread", f0["width_spread"] <= tol / 2)
+        g.check("G9 plausible", 0.9e-6 <= value <= 13e-6)
+    else:
+        g.check("G3 two gap kinds", f0["gap_wide_px"] >= 1.2 * f0["gap_px"])
+        g.check("G7 gap spread", f0["gap_spread"] <= tol / 2)
+        g.check("G9 plausible", 0.5e-6 <= value <= 7.7e-6)
+    trace.emit("measure", "comb", params={"P_um": P * 1e6, "hfw_um": hfw * 1e6, "tuned": tuned})
+    why = (f"{quantity}: rim-box fits on {f0['n_fingers']} fingers at {hfw * 1e6:.0f} um, blur "
+           f"{f0['sigma_px']:.1f} px; gates failed: {g.failed() or 'none'}")
+    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "P": P, "tuned": tuned,
+                                                              "gates": g.passed})
