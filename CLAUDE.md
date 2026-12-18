@@ -30,7 +30,7 @@ uv run python -m microscopy.harness --module all --seeds 1 2 3     # full pipeli
 uv run python -m microscopy.orchestrator --challenge um-asic-pad --source fake          # dry-run offline
 uv run python -m microscopy.orchestrator --challenge um-asic-pad --seed 1               # dry-run, your sandbox
 uv run streamlit run src/microscopy/dashboard/app.py               # live/replay dashboard
-uv run python scripts/register.py --team boat-crew-2 --operator <name> --team-code cbI7Cg3--ZdegjVe
+uv run python scripts/register.py --team boat-crew-2 --operator <name> --team-code <team-code>
 uv run python scripts/smoke.py                     # verify connection; writes runs/smoke.png and runs/schema.json
 ```
 
