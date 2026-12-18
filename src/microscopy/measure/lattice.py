@@ -31,6 +31,7 @@ class Lattice:
     comb_x: float = float("nan")  # px, estimator B along k_x
     comb_y: float = float("nan")
     notes: list[str] = field(default_factory=list)
+    prep: np.ndarray | None = field(default=None, repr=False, compare=False)  # _prep(img), for callers that need it
 
 
 def _prep(img: np.ndarray) -> np.ndarray:
@@ -90,9 +91,13 @@ def measure_lattice(img: np.ndarray, min_px: float, max_px: float) -> Lattice | 
     ys, xs, pw = ys[order], xs[order], pw[order]
     kr = fr[ys, xs]
     snr = np.empty(len(ys))
+    # The ring of each peak lies inside the band: search the band's non-peak pixels only (same pixels, same order,
+    # same median as masking the full 2048^2 grid; that took ~0.15 s per lattice for up to 60 peaks).
+    off = band & ~loc
+    fr_off, p_off = fr[off], p[off]
     for i in range(len(ys)):
-        ring = band & (np.abs(fr - kr[i]) < 0.1 * kr[i]) & ~loc
-        snr[i] = pw[i] / max(float(np.median(p[ring])) if ring.any() else 1e-30, 1e-30)
+        ring = np.abs(fr_off - kr[i]) < 0.1 * kr[i]
+        snr[i] = pw[i] / max(float(np.median(p_off[ring])) if ring.any() else 1e-30, 1e-30)
     good = snr >= 6
     if not good.any():
         return None
@@ -144,9 +149,11 @@ def measure_lattice(img: np.ndarray, min_px: float, max_px: float) -> Lattice | 
     else:
         kx, ky = k2r, k1r
     lat = Lattice(1 / float(np.hypot(*kx)), 1 / float(np.hypot(*ky)), ang1, float(snr[fam].max()),
-                  float(ortho), bool(diag_ok), bool(sub), notes=notes)
-    lat.comb_x = _projection_comb(img, kx)
-    lat.comb_y = _projection_comb(img, ky)
+                  float(ortho), bool(diag_ok), bool(sub), notes=notes, prep=a)
+    flat = np.asarray(img, np.float64)
+    flat = flat - ndimage.gaussian_filter(flat, 64)  # shared by both combs (it was computed once per comb)
+    lat.comb_x = _projection_comb(img, kx, flat)
+    lat.comb_y = _projection_comb(img, ky, flat)
     return lat
 
 
@@ -187,10 +194,14 @@ def _row_basis(a: np.ndarray, k1: np.ndarray, k2: np.ndarray, step: float, snr_a
     return out[0], out[1]
 
 
-def _projection_comb(img: np.ndarray, k: np.ndarray) -> float:
-    """Estimator B: project every pixel onto the k direction (0.25 px bins), fit row centres with a comb."""
-    a = np.asarray(img, np.float64)
-    a = a - ndimage.gaussian_filter(a, 64)
+def _projection_comb(img: np.ndarray, k: np.ndarray, flat: np.ndarray | None = None) -> float:
+    """Estimator B: project every pixel onto the k direction (0.25 px bins), fit row centres with a comb.
+
+    flat: img minus its 64 px Gaussian background, if the caller has it already."""
+    if flat is None:
+        a = np.asarray(img, np.float64)
+        flat = a - ndimage.gaussian_filter(a, 64)
+    a = flat
     h, w = a.shape
     kn = k / np.hypot(*k)
     period = 1 / float(np.hypot(*k))

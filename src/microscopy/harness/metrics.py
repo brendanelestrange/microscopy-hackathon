@@ -17,11 +17,27 @@ from microscopy.instrument.panel import parse_panel
 NAN = float("nan")
 
 
+def est_live_s(calls: dict[str, int]) -> float:
+    """Live wall time for these request counts per call kind (config.LIVE_S_PER_CALL; an unknown kind costs a read)."""
+    lat = config.LIVE_S_PER_CALL
+    return float(sum(lat.get(kind, lat["readouts"]) * n for kind, n in calls.items()))
+
+
+def est_scored_s(client_s: float, requests: int) -> float:
+    """Time the server would count: our side between requests (measured) + the non-engine part of each request."""
+    return client_s + requests * config.SCORED_S_PER_REQUEST
+
+
 def cost(inst: Instrument, live: bool) -> dict:
+    """Cost row. `t_s` is the time the score uses: live, the server's run clock (else our wall clock); offline,
+    est_scored_s. est_live_s estimates our wall clock (it includes engine waits, which the server does not count)."""
     led = inst.ledger
-    est = led.elapsed_s if live else led.requests * config.LIVE_S_PER_REQUEST
-    return {"wall_s": round(led.elapsed_s, 3), "est_live_s": round(est, 2), "requests": led.requests,
-            "writes": led.writes, "images": led.images, "dose_C": led.dose_est_C, "touch_alarms": led.touch_alarms}
+    est = led.elapsed_s if live else est_live_s(led.calls)
+    t_s = led.run_s if live else est_scored_s(led.client_s, led.requests)
+    return {"wall_s": round(led.elapsed_s, 3), "est_live_s": round(est, 2), "t_s": round(t_s, 2),
+            "client_s": round(led.client_s, 3), "call_s": round(led.call_s, 3), "requests": led.requests,
+            "writes": led.writes, "images": led.images, "calls": dict(led.calls), "dose_C": led.dose_est_C,
+            "touch_alarms": led.touch_alarms}
 
 
 def align_metrics(inst: Instrument, errors: dict) -> dict:
@@ -83,9 +99,19 @@ def summarize(rows: list[dict]) -> dict:
             entry["expected_score_per_challenge"] = {c: _nanmean([r.get("score_if_submitted") for r in v])
                                                      for c, v in per_ch.items()}
             entry["expected_total_score"] = float(np.nansum(list(entry["expected_score_per_challenge"].values())))
+            entry["signed_error_per_challenge"] = {c: signed_error(v) for c, v in per_ch.items()}
             entry["calibration"] = calibration(rs)
         out["modules"][mod] = entry
     return out
+
+
+def signed_error(rows: list[dict]) -> dict:
+    """(measured - true) / true over the rows with a known truth: n, mean, min, max. A mean far from 0 with a small
+    min-max range is a bias (e.g. the fake scene drawing features too wide), not noise."""
+    e = [float(r["rel_err"]) for r in rows if isinstance(r.get("rel_err"), (int, float)) and math.isfinite(r["rel_err"])]
+    if not e:
+        return {"n": 0, "mean": NAN, "min": NAN, "max": NAN}
+    return {"n": len(e), "mean": float(np.mean(e)), "min": min(e), "max": max(e)}
 
 
 def _nanmean(xs) -> float:

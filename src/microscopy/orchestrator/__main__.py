@@ -99,7 +99,18 @@ def main(argv: list[str] | None = None) -> int:
         inst, result = _run(a, spec, make_runner(a))
     print(f"trace: {run_dir / 'trace.jsonl'}  (dashboard: uv run streamlit run src/microscopy/dashboard/app.py)")
     _report(inst, result)
-    return 0
+    return exit_code(a.live, result)
+
+
+def exit_code(live: bool, result: Result) -> int:
+    """0, or for a scored run that did not end in an accepted answer: 3 = server said wrong, 4 = nothing submitted.
+
+    scripts/scored_run.sh stops its sequence on these, so a failed attempt is looked at before the next is spent."""
+    if not live:
+        return 0
+    if not result.debug.get("submitted"):
+        return 4
+    return 0 if (result.debug.get("server") or {}).get("correct") else 3
 
 
 def _run(a, spec, run):
@@ -136,6 +147,8 @@ def _report(inst, result) -> None:
     print("\nstages:")
     for name, st in result.debug.get("stages", {}).items():
         print(f"  {name:8s} conf={st['confidence']:.2f} answer={st['answer']}  why={st['why']}")
+    if result.debug.get("submitted"):
+        print(f"SERVER: {result.debug.get('server')}")
     led = inst.ledger
     print(f"ledger: {led.elapsed_s:.1f}s requests={led.requests} writes={led.writes} images={led.images} "
           f"dose={led.dose_est_C:.2e}C alarms={led.touch_alarms}")

@@ -351,13 +351,21 @@ def solve_comb(inst: Instrument, quantity: str) -> Result:
     # An unresolved blur (SIGMA_UNRESOLVED_PX) is as sharp as this view can show: nothing left to tune, and the two
     # methods then differ by the rim-box's own offset, not by blur.
     for control, step in (("focus", 40e-6), ("stigY", 0.2), ("stigX", 0.2)):
-        if not fa.get("ok") or fa.get("unresolved") or not methods_diff(fa, quantity) > tol / 2:
+        if sharpen.spent(tuned) or not fa.get("ok") or fa.get("unresolved") or not methods_diff(fa, quantity) > tol / 2:
             break
-        tuned.append(sharpen.tune(inst, control, step, float(fa["sigma_px"]) ** 2, frame_fn))
-        img, ro = m._frame(inst, f"frame after {control}")
-        fa = frame_fn(img, m._pixel(ro))
-    img, ro = m._frame(inst, "frame B")
-    frames = [fa, frame_fn(img, m._pixel(ro))]
+        try:
+            tuned.append(sharpen.tune(inst, control, step, float(fa["sigma_px"]) ** 2, frame_fn))
+            img, ro = m._frame(inst, f"frame after {control}")
+            fa = frame_fn(img, m._pixel(ro))
+        except RuntimeError as e:  # out of writes or time: keep the reading we have
+            if not sharpen.budget_spent(e):
+                raise
+            tuned.append({"control": sharpen.BUDGET, "why": str(e)})
+            m.note_budget(inst, str(e))
+    frames = [fa]
+    if not sharpen.spent(tuned):  # else the controls may sit at a probe value: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(frame_fn(img, m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     key = "width_px" if quantity == "width" else "gap_px"
     trace.emit("measure", "comb", params={"P_um": P * 1e6, "P_from": p_from, "hfw_um": hfw * 1e6, "tuned": tuned,

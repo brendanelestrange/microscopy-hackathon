@@ -61,6 +61,21 @@ class Blob:
         return self.height_m * self.width_m * self.fill
 
 
+def _square(op, mask: np.ndarray, n: int) -> np.ndarray:
+    """Binary erosion or dilation by an n x n square as a row pass then a column pass: the same result as the square
+    itself (a square is a row segment plus a column segment), but O(n) per pixel instead of O(n^2). The 32 px opening
+    in _largest_block took 0.8 s of the 1.1-1.4 s that recognising the lens or metal window took on live maps."""
+    return op(op(mask, np.ones((1, n), bool)), np.ones((n, 1), bool))
+
+
+def _opening(mask: np.ndarray, n: int) -> np.ndarray:
+    return _square(ndimage.binary_dilation, _square(ndimage.binary_erosion, mask, n), n)
+
+
+def _closing(mask: np.ndarray, n: int) -> np.ndarray:
+    return _square(ndimage.binary_erosion, _square(ndimage.binary_dilation, mask, n), n)
+
+
 def _px(size_m: float, m: StageMap) -> int:
     """A length in metres as whole map pixels (at least 1)."""
     return max(round(size_m / m.pixel_m), 1)
@@ -96,7 +111,7 @@ def _solid_rectangles(m: StageMap, min_m: float, max_m: float, min_aspect: float
     """Filled rectangles in a size range. aspect = width / height."""
     for level in DIM_LEVELS:
         # Opening wipes out thin lines, so a pad still counts when a wire or frame touches it.
-        mask = ndimage.binary_opening(bright_mask(m, level), np.ones((_px(6 * UM, m),) * 2))
+        mask = _opening(bright_mask(m, level), _px(6 * UM, m))
         found = [b for b in find_blobs(mask, m)
                  if min_m <= b.height_m <= max_m and min_m <= b.width_m <= max_m
                  and min_aspect <= b.width_m / b.height_m <= max_aspect and b.fill > 0.85]
@@ -121,7 +136,7 @@ def _largest_block(m: StageMap) -> Blob | None:
     mask = a > background + max(BLOCK_LEVEL * (bright - background), 4 * noise)
     size = _px(20 * UM, m)
     padded = np.pad(mask, 2 * size)  # padding: closing would otherwise eat into blocks at the map edge
-    solid = ndimage.binary_opening(ndimage.binary_closing(padded, np.ones((size, size))), np.ones((2 * size, 2 * size)))
+    solid = _opening(_closing(padded, size), 2 * size)
     solid = solid[2 * size:-2 * size, 2 * size:-2 * size]
     big = [b for b in find_blobs(solid, m) if min(b.height_m, b.width_m) >= MIN_BLOCK_M and b.fill > 0.5]
     return max(big, key=lambda b: b.area_m2, default=None)
@@ -196,7 +211,7 @@ def grating(m: StageMap) -> Hit | None:
         return int(b.mask[:, :third].sum()), int(b.mask[:, -third:].sum())
 
     for level in DIM_LEVELS:
-        mask = ndimage.binary_opening(bright_mask(m, level), np.ones((_px(4 * UM, m),) * 2))
+        mask = _opening(bright_mask(m, level), _px(4 * UM, m))
         wedges = [b for b in find_blobs(mask, m)
                   if 50 * UM <= b.width_m <= 250 * UM and 8 * UM <= b.height_m <= 50 * UM
                   and b.width_m > 3 * b.height_m and max(ends(b)) > 1.5 * min(ends(b))]  # one end clearly wider

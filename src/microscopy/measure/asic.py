@@ -153,8 +153,7 @@ def solve_pad(inst: Instrument) -> Result:
     hfw = max(1.6 * D0, 40e-6)
     box = (slice(int(sq.cy - sq.side / 2), int(sq.cy + sq.side / 2)), slice(int(sq.cx - sq.side / 2),
                                                                           int(sq.cx + sq.side / 2)))
-    m._centre_on_box(inst, box, ro, "centre the pad")
-    m._set(inst, "pad measurement view", mag=0.127 / hfw, dwell=1.5e-6)
+    m._centre_on_box(inst, box, ro, "centre the pad and zoom", also={"mag": 0.127 / hfw, "dwell": 1.5e-6})
     frames = []
     for name in ("frame A", "frame B"):
         im, r = m._frame(inst, name)
@@ -188,39 +187,56 @@ class Track:
     vertical: bool
 
 
-def find_tracks(img: np.ndarray) -> list[Track]:
-    """Bright elongated components (length >= 4x thickness, >= 40 px), each width refined by a box fit."""
+def find_tracks(img: np.ndarray, keep: str = "all") -> list[Track]:
+    """Bright elongated components (length >= 4x thickness, >= 40 px), each width refined by a box fit.
+
+    keep: which components get the box fit and are returned (the fit is ~0.1 s each; the components are found first):
+        "all"     every one;
+        "long"    those group_steps keeps (length >= half the longest), so group_steps(find_tracks(img, "long")) ==
+                  group_steps(find_tracks(img));
+        "central" the one whose centre is nearest the frame centre (what measure_feature reads).
+    WHY: live 60 um ASIC search frames hold 180-680 elongated components (scored M2 run frame 87: 559, of which
+    group_steps keeps 3); fitting all of them took 21-69 s of CPU per frame (scripts/replay_live.py timings).
+    """
     a = opm.as_float(img)
     m = _bright_mask(a, 0.35, 1.0)
     lab, _n = ndimage.label(m)
-    out = []
+    comps = []
     for i, sl in enumerate(ndimage.find_objects(lab), 1):
         comp = lab[sl] == i
         hh, ww = comp.shape
         area = float(comp.sum())
-        vertical = hh >= ww
         length = float(max(hh, ww))
         thick = area / length
         if length < 40 or length < 4 * thick:
             continue
         cy, cx = ndimage.center_of_mass(comp)
-        cx += sl[1].start
-        cy += sl[0].start
-        # width: profile across the track over its middle half, box fit
-        if vertical:
-            r0, r1 = sl[0].start + hh // 4, sl[0].stop - hh // 4
-            c0, c1 = max(0, int(sl[1].start - 3 * thick - 6)), min(a.shape[1], int(sl[1].stop + 3 * thick + 6))
-            f = a[r0:r1, c0:c1].mean(axis=0)
-            e1, e2 = sl[1].start - c0, sl[1].stop - c0
-        else:
-            r0, r1 = max(0, int(sl[0].start - 3 * thick - 6)), min(a.shape[0], int(sl[0].stop + 3 * thick + 6))
-            c0, c1 = sl[1].start + ww // 4, sl[1].stop - ww // 4
-            f = a[r0:r1, c0:c1].mean(axis=1)
-            e1, e2 = sl[0].start - r0, sl[0].stop - r0
-        fit = edges.fit_box(np.arange(len(f), dtype=float), f, float(e1), float(e2))
-        width = fit.width if fit.ok else thick
-        out.append(Track(float(cx), float(cy), length, float(width), vertical))
-    return out
+        comps.append((sl, hh >= ww, length, thick, float(cx + sl[1].start), float(cy + sl[0].start)))
+    if comps and keep == "long":
+        top = max(c[2] for c in comps)
+        comps = [c for c in comps if c[2] >= 0.5 * top]
+    elif comps and keep == "central":
+        comps = [min(comps, key=lambda c: math.hypot(c[4] - 512, c[5] - 384))]
+    return [_fit_track(a, *c) for c in comps]
+
+
+def _fit_track(a: np.ndarray, sl: tuple[slice, slice], vertical: bool, length: float, thick: float, cx: float,
+               cy: float) -> Track:
+    """Width of one component: profile across the track over its middle half, box fit."""
+    hh, ww = sl[0].stop - sl[0].start, sl[1].stop - sl[1].start
+    if vertical:
+        r0, r1 = sl[0].start + hh // 4, sl[0].stop - hh // 4
+        c0, c1 = max(0, int(sl[1].start - 3 * thick - 6)), min(a.shape[1], int(sl[1].stop + 3 * thick + 6))
+        f = a[r0:r1, c0:c1].mean(axis=0)
+        e1, e2 = sl[1].start - c0, sl[1].stop - c0
+    else:
+        r0, r1 = max(0, int(sl[0].start - 3 * thick - 6)), min(a.shape[0], int(sl[0].stop + 3 * thick + 6))
+        c0, c1 = sl[1].start + ww // 4, sl[1].stop - ww // 4
+        f = a[r0:r1, c0:c1].mean(axis=1)
+        e1, e2 = sl[0].start - r0, sl[0].stop - r0
+    fit = edges.fit_box(np.arange(len(f), dtype=float), f, float(e1), float(e2))
+    width = fit.width if fit.ok else thick
+    return Track(cx, cy, length, float(width), vertical)
 
 
 def group_steps(tracks: list[Track], ratio: float = 1.1) -> list[list[Track]]:
@@ -264,7 +280,7 @@ def solve_track(inst: Instrument, level: int) -> Result:
     m._set(inst, "track search view", mag=0.127 / hfw, res=m.RES, dwell=1e-6)
     img, ro = m._frame(inst, "track search frame")
     p = m._pixel(ro)
-    tracks = find_tracks(img)
+    tracks = find_tracks(img, keep="long")  # group_steps drops the rest: same steps, no fits for them
     steps = group_steps(tracks)
     trace.emit("measure", "tracks", params={"steps": [[round(t.width * p * 1e9) for t in st] for st in steps]})
     if not steps:
@@ -277,17 +293,18 @@ def solve_track(inst: Instrument, level: int) -> Result:
     W0 = tr.width * p
     box = (slice(int(tr.cy - 4), int(tr.cy + 4)), slice(int(tr.cx - 4), int(tr.cx + 4)))
     # a zoom of 4x or more follows, so centre to the pixel (the 10 % dead zone left M3 out of the 16 um view)
-    m._centre_on_box(inst, box, ro, "centre the track", dead_frac=0.0)
     hfw = float(np.clip(W0 * 1024 / 40, 6e-6, 16e-6))
-    m._set(inst, "track measurement view", mag=0.127 / hfw, dwell=1.5e-6)
+    m._centre_on_box(inst, box, ro, "centre the track and zoom", dead_frac=0.0,
+                     also={"mag": 0.127 / hfw, "dwell": 1.5e-6})
     img, ro = m._frame(inst, "frame A")
     img, ro = m._upright(inst, img, ro, 4, 600)
     fa = track_frame(img, m._pixel(ro), W0 / m._pixel(ro))
     tol = _tolerance(f"um-asic-m{level}-width")
     focus, fa = sharpen.sharpen(inst, fa, lambda im, px: track_frame(im, px, W0 / px), tol)
     frames = [fa]
-    img, ro = m._frame(inst, "frame B")
-    frames.append(track_frame(img, m._pixel(ro), W0 / m._pixel(ro)))
+    if not sharpen.spent(focus):  # budget spent while tuning: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(track_frame(img, m._pixel(ro), W0 / m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({"value": W0}, 0.1, "box fit failed: 60 um-view width",

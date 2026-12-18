@@ -54,7 +54,7 @@ def test_target_ends_up_inside_the_view_measure_uses(cid):
     assert miss_m(cid, res.answer["x"], res.answer["y"]) < measure.FOV_M[cid] / 2
     stage = inst.readouts()["stage"]
     assert (stage["x"], stage["y"]) == pytest.approx((res.answer["x"], res.answer["y"]))  # left on the target
-    assert inst.ledger.writes - writes <= 16  # 3 to get there, 12 to focus
+    assert inst.ledger.writes - writes <= 2 + config.FOCUS_MAX_LOOKS + 1  # map, one per focus image, final focus
 
 
 @pytest.mark.parametrize("cid", challenges.challenge_ids())
@@ -127,3 +127,34 @@ def test_targets_on_live_maps_that_used_to_fail(seed, cid, col, row):
     assert abs(hit.u - col) * 1.24 < 15
     if row is not None:
         assert abs(hit.v - row) * 1.24 < 15
+
+
+@pytest.mark.parametrize("n", [1, 2, 4, 5, 16, 32])
+def test_separable_square_morphology_matches_the_square(n):
+    from scipy import ndimage
+
+    from microscopy.locate import recognise
+
+    rng = np.random.default_rng(n)
+    m = ndimage.gaussian_filter(rng.random((120, 170)), 3) > 0.5
+    assert (recognise._opening(m, n) == ndimage.binary_opening(m, np.ones((n, n)))).all()
+    assert (recognise._closing(m, n) == ndimage.binary_closing(m, np.ones((n, n)))).all()
+
+
+def test_known_settings_cost_one_write_and_one_frame():
+    cid = "um-asic-pad"
+    inst = FakeInstrument.for_challenge(cid, seed=2)
+    t = inst.scene.targets[cid]
+    known = {"x": t["x"], "y": t["y"], "focus": inst.s.focus_true()}
+    w, r = inst.ledger.writes, inst.ledger.requests
+    res = locate.solve(inst, challenges.briefing(cid), known=known)
+    assert res.answer == pytest.approx({"x": t["x"], "y": t["y"]})
+    assert (inst.ledger.writes - w, inst.ledger.requests - r) == (1, 2)
+    assert inst.controls()["focus"] == pytest.approx(known["focus"])
+
+
+def test_known_settings_with_nothing_there_fall_back_to_the_map():
+    cid = "um-asic-pad"
+    inst = FakeInstrument.for_challenge(cid, seed=2)
+    res = locate.solve(inst, challenges.briefing(cid), known={"x": 5.9e-4, "y": 5.9e-4, "focus": 0.03})
+    assert res.debug.get("candidate") is not None  # mapped and recognised instead

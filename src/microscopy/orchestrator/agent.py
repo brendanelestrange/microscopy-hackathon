@@ -12,6 +12,8 @@ Design (docs/COMPETITION.md + README "Claude agent"):
 - Claude never invents the measured value: it can only propose an ACCEPTED value (Tools.candidates):
   a run_stage('measure') value, or two good=true measure_feature readings at the same view that agree within
   the tolerance. The submitted number is the accepted value itself, never Claude's copy of it.
+- No LLM turn where the answer is already decided: the scripted align -> locate -> measure run before the first
+  call (config.AGENT_PRELUDE), and a value the rules accept outright (Tools.auto_propose) ends the run at once.
 - Scored time (the server's run clock) counts. Hard stops: config.SUBMIT_DEADLINE_S and config.LLM_MAX_TURNS; heavy
   tools are refused when they could run past the action budget or the deadline. On a stop, a refusal or an API
   error the run falls back to the best-supported value, else the scripted measure stage.
@@ -44,16 +46,7 @@ DEADLINE_MARGIN_S = 30.0
 MIN_WRITES_LEFT = 10  # stop calling Claude below this: the submit itself is a write
 WARN_TURNS_LEFT = 6  # tell Claude to propose when this few turns remain...
 WARN_WRITES_LEFT = 45  # ...or this few actions (a scripted measure takes ~20-40)
-# Worst-case actions per heavy tool. Live scored traces of 2026-12-17, max seen per call, rounded up: align 29,
-# locate 16, measure 31 (um-lens-pillar-diameter), autofocus 12, align_column 13. refocus is the measure module's
-# contract (<= 30 actions; the old one took 39-71). measure_feature only scans a frame: 0 actions in all 68 calls.
-TOOL_WRITES = {"refocus": 30, "run_stage/align": 30, "run_stage/locate": 20, "run_stage/measure": 35,
-               "autofocus": 15, "align_column": 15}
-# Worst-case wall seconds per heavy tool in the same traces (max seen, rounded up). The scored clock leaves out
-# engine waits, so it runs slower than wall time (um-mems-pitch scored 757 => t <= 139 s at 269 s wall): these are
-# upper bounds. refocus: 30 actions at the slowest rate seen (um-pic-cladding, 374 s for 71 actions = 5.3 s each).
-TOOL_SECONDS = {"refocus": 160, "run_stage/align": 70, "run_stage/locate": 75, "run_stage/measure": 110,
-                "autofocus": 35, "align_column": 50}
+# Per-tool worst-case actions and seconds (the refusal rule): config.TOOL_WRITES, config.TOOL_SECONDS.
 # A scripted measure with every quality gate passed is proposed at once. Live: confidence 1.0 was right
 # (um-lens-diameter, submitted at 98 s, 785 points); 0.83 (um-asic-m3-width) and 0.67 (um-asic-m1-width) were wrong.
 CONFIDENT_STAGE = 1.0
@@ -63,6 +56,10 @@ CONFIDENT_STAGE = 1.0
 MAX_REJECTED_IN_A_ROW = 3
 # Live: the only run with more than 3 scripted measures (um-tilt-height, 5 calls) got the same failure every time.
 MAX_MEASURE_STAGES = 3
+# Live: 6 runs asked for a second refocus; none got a right answer after it. Of the 3 that ran, um-pic-grating-pitch
+# (137 s) and um-lens-period (143 s) used up the 180 actions and never submitted, and um-tilt-height's (215 s) returned
+# the first one's settings (focus 9.084 vs 9.076 mm, stigY 0.332 vs 0.322). Refocus was 48 % of all tool time.
+MAX_REFOCUS = 1
 SETTABLE = {"focus", "stigX", "stigY", "mag", "srot", "rot", "tilt", "res", "dwell", "contrast", "brightness",
             "gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY", "spot", "detector"}
 
@@ -78,7 +75,8 @@ coarse ones (run_stage, autofocus, align_column) and look at images only when a 
 Numbers come from tools, never from your own estimate of an image. Only accepted values can be submitted: a
 run_stage("measure") value, or a measure_feature value with good=true repeated at the same view (two good readings
 agreeing within the tolerance). good=true on one frame is not proof; never average readings that disagree.
-Propose at once when run_stage("measure") passes all gates (confidence 1.0) or two independent readings agree.
+When run_stage("measure") passes all gates (confidence 1.0) or two independent readings agree, the run proposes
+that value by itself and ends.
 
 run_stage("measure") may set scan rotation (srot) to make lines run upright: that is on purpose, leave it.
 A reading at another view (mag, srot, stage, tilt) is not a re-check of an earlier number.
@@ -111,7 +109,8 @@ TOOLS: list[dict] = [
      "input_schema": _schema({})},
     {"name": "refocus", "description": "Focus and remove astigmatism for the current view: a wide stigY sweep at a "
      "30 um view (read as two line foci), then focus and a fine stig check here. Use when a frame under 30 um "
-     "looks smeared or measure_feature reports good=false. Slow: up to 30 actions. Returns focus, stigX, stigY.",
+     "looks smeared or measure_feature reports good=false. Slow: up to 30 actions; once per run. Returns focus, stigX, "
+     "stigY.",
      "input_schema": _schema({})},
     {"name": "find_candidates", "description": "Scan a frame and return up to k likely target positions "
      "(pixel and the stage x, y that would centre each, with a score). Sets srot to 0 first if it is not.",
@@ -170,6 +169,7 @@ class Tools:
         self.stage_view: tuple | None = None  # the view the last scripted measure left
         self.rejected_in_a_row = 0
         self.measure_stages = 0
+        self.refocuses = 0
         self.proposal: dict | None = None
 
     # ---- what may be submitted ------------------------------------------------
@@ -221,14 +221,33 @@ class Tools:
             return "The scripted measure passed every quality gate: call propose_submit(value=null) now."
         return None
 
+    def auto_propose(self) -> bool:
+        """Propose the best accepted value without an LLM turn when the rules already say "propose now" (tier 1 or 2,
+        the same cases as _advice). That turn only ever copied cands[0] (propose_submit(value=null)), and live it cost:
+        um-lens-diameter 2 turns + get_state after its confidence-1.0 measure (98 s, solved); um-mems-pitch 3 turns,
+        7 s after its two scripted values agreed (solved); um-lens-period ignored an agreement at 279 s and lost the
+        submit to the action budget. The human approval and the submit confirmation still follow."""
+        c = self.candidates()
+        if self.proposal is not None or not c or c[0]["tier"] > 2:
+            return False
+        top, tol = c[0], self.spec.tolerance
+        conf = max(x["confidence"] for x in c if _agree(x["value"], top["value"], tol))  # the agreeing stage's gates
+        self.proposal = {"value": float(top["value"]), "confidence": float(min(max(conf, 0.0), 1.0)),
+                         "why": f"accepted without an LLM turn: {top['source']}"
+                                + (" agrees with another reading" if top["tier"] == 1 else ", every gate passed"),
+                         "source": top["source"]}
+        trace.emit("agent", "auto_propose", params={"answer": {"value": self.proposal["value"]}, "tier": top["tier"]},
+                   confidence=self.proposal["confidence"], why=self.proposal["why"])
+        return True
+
     # ---- budget ---------------------------------------------------------------
     def refusal(self, key: str) -> str | None:
         """Why a heavy tool must not start now (it could spend the last actions or run past the deadline), or None."""
-        need = TOOL_WRITES.get(key, 0)
+        need = config.TOOL_WRITES.get(key, 0)
         left = WRITE_BUDGET - self.inst.ledger.writes
         if need and left - need < MIN_WRITES_LEFT:  # live um-lens-period: refocus ran past the 180-action budget
             return f"{key} needs up to {need} actions but only {left} are left"
-        secs, t = TOOL_SECONDS.get(key, 0), elapsed_s(self.inst)
+        secs, t = config.TOOL_SECONDS.get(key, 0), elapsed_s(self.inst)
         # The loop only checks the deadline before asking Claude; one refocus took 374 s (um-pic-cladding)
         if secs and t + secs > config.SUBMIT_DEADLINE_S:
             return f"{key} can take {secs} s but only {max(config.SUBMIT_DEADLINE_S - t, 0):.0f} s are left"
@@ -300,6 +319,10 @@ class Tools:
         return json.dumps({"sharpness": align.autofocus(self.inst)})
 
     def t_refocus(self) -> str:
+        if self.refocuses >= MAX_REFOCUS:
+            raise ValueError(f"refocus already ran {MAX_REFOCUS} time(s) this run; another gives the same focus and "
+                             f"costs 100-200 s. Measure, or propose_submit your best accepted value {self.best()}")
+        self.refocuses += 1
         measure.refocus(self.inst)
         self.rejected_in_a_row = 0  # a sharper frame is a real reason to measure again
         c = self.inst.controls()
@@ -412,11 +435,48 @@ def _text(content: list[dict]) -> str:
     return " ".join(b.get("text", "") for b in content if b.get("type") == "text").strip()
 
 
+def _exec(tools: Tools, name: str, args: dict, **extra) -> tuple[list[dict] | str, bool]:
+    """Run one tool call; errors come back as text (is_error), never raised. Traced as agent.tool_call."""
+    t0 = time.monotonic()
+    try:
+        out, err = tools.call(name, args), False
+    except Exception as e:  # noqa: BLE001 - errors go back to Claude as is_error results
+        out, err = f"Error: {type(e).__name__}: {e}", True
+    trace.emit("agent", "tool_call", params={"tool": name, "input": args, "error": err,
+                                             "tool_s": round(time.monotonic() - t0, 3), **extra},
+               why=out[:200] if isinstance(out, str) else "image")
+    return out, err
+
+
+PRELUDE_STAGES = ("align", "locate", "measure")
+
+
+def _prelude(inst: Instrument, tools: Tools) -> str:
+    """The scripted stages and a get_state, before the first LLM call; returns their results for the task text.
+
+    Every scored run of 2026-12-17 opened with exactly these calls, one per turn (64 turns, 47 s of LLM latency in
+    16 runs, plus ensure_imaging, which align.solve already does). Same tools, same refusal rules and bookkeeping as
+    when Claude asks for them; align and locate stop FINAL_STAGE_RESERVE_S before the deadline like the scripted run.
+    """
+    lines = []
+    for name in PRELUDE_STAGES:
+        cutoff = config.SUBMIT_DEADLINE_S - (0.0 if name == PRELUDE_STAGES[-1] else config.FINAL_STAGE_RESERVE_S)
+        if elapsed_s(inst) > cutoff:
+            lines.append(f"run_stage('{name}'): skipped, past the deadline")
+            continue
+        out, _ = _exec(tools, "run_stage", {"name": name}, prelude=True)
+        lines.append(f"run_stage('{name}') -> {out}")
+    out, _ = _exec(tools, "get_state", {}, prelude=True)
+    lines.append(f"get_state -> {out}")
+    return "\n".join(lines)
+
+
 def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confirm: Confirm | None = None,
               llm: LLM | None = None, ask: Callable[[str], str] | None = None,
-              approve: Callable[[dict], bool] | None = None) -> Result:
+              approve: Callable[[dict], bool] | None = None, prelude: bool | None = None) -> Result:
     """Claude-driven run. `approve(proposal)` is the human gate on the proposal (default: accept).
 
+    prelude (default config.AGENT_PRELUDE): run align -> locate -> measure -> get_state before the first LLM call.
     Live submission still needs dry_run=False AND confirm() (same as the scripted pipeline).
     """
     if llm is None:
@@ -430,11 +490,19 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
     tool_list = TOOLS if ask else [t for t in TOOLS if t["name"] != "ask_human"]
     task = (f"Challenge {briefing.id}. Task: {briefing.brief}\n\nParsed target: quantity={spec.quantity}, "
             f"feature={spec.feature}, unit={spec.unit}, tolerance={spec.tolerance:.1%}. {spec.hint}")
-    messages: list[dict] = [{"role": "user", "content": task}]
     stop_reason = "max_turns"
+    if config.AGENT_PRELUDE if prelude is None else prelude:
+        done = _prelude(inst, tools)
+        task += ("\n\nAlready done before this conversation (the same tools; results as they returned; this "
+                 f"run_stage('measure') counts towards the {MAX_MEASURE_STAGES} per run):\n{done}")
+        if tools.auto_propose():
+            stop_reason = "auto_propose"
+    messages: list[dict] = [{"role": "user", "content": task}]
     tokens = {"input": 0, "output": 0, "cache_read": 0}
     warned = False
     for turn in range(config.LLM_MAX_TURNS):
+        if tools.proposal is not None:
+            break
         if elapsed_s(inst) > config.SUBMIT_DEADLINE_S - DEADLINE_MARGIN_S:
             stop_reason = "deadline"
             break
@@ -463,8 +531,11 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
         tokens["output"] += usage.get("output_tokens", 0)
         tokens["cache_read"] += usage.get("cache_read_input_tokens", 0)
         content = resp.get("content", [])
+        # t_run_s: the scored clock (server time_used when known) at the reply, so the next live traces split LLM
+        # time from tool time on the clock that counts; the 2026-12-17 traces only had wall time.
         trace.emit("agent", "llm_call", params={"turn": turn, "stop_reason": resp.get("stop_reason"),
-                                                "latency_s": resp.get("_latency_s"), "usage": usage},
+                                                "latency_s": resp.get("_latency_s"), "usage": usage,
+                                                "t_run_s": round(elapsed_s(inst), 2), "writes": inst.ledger.writes},
                    why=_text(content)[:300])
         if resp.get("stop_reason") == "refusal":
             stop_reason = "refusal"
@@ -479,19 +550,14 @@ def run_agent(inst: Instrument, briefing: Briefing, dry_run: bool = True, confir
             break
         results = []
         for b in uses:
-            t0 = time.monotonic()
-            try:
-                out = tools.call(b["name"], b.get("input") or {})
-                err = False
-            except Exception as e:  # noqa: BLE001 - errors go back to Claude as is_error results
-                out, err = f"Error: {type(e).__name__}: {e}", True
-            trace.emit("agent", "tool_call", params={"tool": b["name"], "input": b.get("input"), "error": err,
-                                                     "tool_s": round(time.monotonic() - t0, 3)},
-                       why=out[:200] if isinstance(out, str) else "image")
+            out, err = _exec(tools, b["name"], b.get("input") or {})
             results.append({"type": "tool_result", "tool_use_id": b["id"], "content": out, "is_error": err})
         messages.append({"role": "user", "content": results})  # all results in ONE user message
         if tools.proposal is not None:
             stop_reason = "proposed"
+            break
+        if tools.auto_propose():
+            stop_reason = "auto_propose"
             break
 
     cands = tools.candidates()
