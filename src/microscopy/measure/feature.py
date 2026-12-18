@@ -4,7 +4,7 @@ measure_feature runs the same per-frame function the challenge's solver uses, on
 moves, no zoom. It is only as good as the view the agent has set; solve() chooses the view itself. If that method
 finds nothing, it falls back to main's generic run-length edges (generic.py, main's old edges.py, unchanged), as main
 did, with details.good = False.
-refocus is main's focus + stigmator routine, kept unchanged for the agent (align.autofocus + stig.sweep_stig).
+refocus (focus + stigmator, at most 30 writes) lives in refocus.py; re-exported here for measure.feature.refocus.
 """
 
 from __future__ import annotations
@@ -13,16 +13,12 @@ import math
 
 import numpy as np
 
-from microscopy import align
 from microscopy.challenges import TargetSpec
-from microscopy.instrument import Instrument
 from microscopy.measure import asic, bands, comb, duty, opm, pillar, plausible, spiral
 from microscopy.measure import disc as discmod
 from microscopy.measure.generic import Measurement
 from microscopy.measure.generic import measure_feature as generic_measure_feature
 from microscopy.measure.lattice import measure_lattice
-from microscopy.measure.stig import sweep_stig
-from microscopy.outage import keep_trying
 
 
 def _px(m: float, pixel: float, lo: float = 4.0) -> float:
@@ -134,25 +130,4 @@ def measure_feature(img: np.ndarray, ro: dict, spec: TargetSpec, context: dict |
                        method=cid, details=details)
 
 
-STIG_FOV_M = 30e-6
-
-
-def refocus(inst: Instrument) -> None:
-    """Focus and stigmate: wide stigY sweep at STIG_FOV_M (or here, if the view is that large), then refine here.
-    Main's routine, unchanged; solve() does not use it (each solver tunes on its own measurement)."""
-    mag = float(keep_trying(inst.controls, "reading the view")["mag"])
-    small = 0.127 / mag < STIG_FOV_M
-    if small:
-        keep_trying(lambda: inst.set(mag=0.127 / STIG_FOV_M), "view for stigmating")
-    align.autofocus(inst, span=1.6e-4, steps=9, refine=1)
-    found = sweep_stig(inst) is not None
-    align.autofocus(inst, span=4e-5, steps=5, refine=1)
-    if small:
-        keep_trying(lambda: inst.set(mag=mag), "back to the measuring view")
-        if not found:
-            align.autofocus(inst, span=4e-5, steps=5, refine=1)
-            sweep_stig(inst)
-            align.autofocus(inst, span=1e-5, steps=3, refine=0)
-        elif align.autofocus(inst, span=2e-5, steps=5, refine=1):
-            align.autostig(inst, span=0.1)
-            align.autofocus(inst, span=1e-5, steps=3, refine=0)
+from microscopy.measure.refocus import STIG_FOV_M, refocus  # noqa: F401  (agent tool, lives in refocus.py)
