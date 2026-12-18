@@ -302,8 +302,9 @@ def solve_track(inst: Instrument, level: int) -> Result:
     tol = _tolerance(f"um-asic-m{level}-width")
     focus, fa = sharpen.sharpen(inst, fa, lambda im, px: track_frame(im, px, W0 / px), tol)
     frames = [fa]
-    img, ro = m._frame(inst, "frame B")
-    frames.append(track_frame(img, m._pixel(ro), W0 / m._pixel(ro)))
+    if not sharpen.spent(focus):  # budget spent while tuning: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(track_frame(img, m._pixel(ro), W0 / m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({"value": W0}, 0.1, "box fit failed: 60 um-view width",

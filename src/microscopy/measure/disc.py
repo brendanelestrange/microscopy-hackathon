@@ -172,11 +172,12 @@ def fit_circle(x: np.ndarray, y: np.ndarray) -> tuple[float, float, float, np.nd
     return float(xc), float(yc), float(r), keep
 
 
-def measure_disc(img: np.ndarray, coarse: Disc | None = None) -> Disc | None:
+def measure_disc(img: np.ndarray, coarse: Disc | None = None, n_rays: int = 720) -> Disc | None:
+    """Circle fit to n_rays rim rays (each an erf fit, ~4 ms: the solver's main CPU cost)."""
     d = coarse or coarse_disc(img)
     if d is None:
         return None
-    x, y, diag = rim_rays(img, d)
+    x, y, diag = rim_rays(img, d, n_rays)
     if len(x) < 20:
         d.notes.append(f"only {len(x)} rim points")
         return d if len(x) == 0 else None

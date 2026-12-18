@@ -68,3 +68,34 @@ def test_find_tracks_long_and_central_fit_only_what_is_used():
     assert [[(t.cx, t.cy, t.width) for t in s] for s in asic.group_steps(longs)] == key
     central = asic.find_tracks(img, "central")
     assert central == [min(every, key=lambda t: np.hypot(t.cx - 512, t.cy - 384))]
+
+
+class RunBudgetSpent(RuntimeError):  # stands in for microscopy.instrument.RunBudgetSpent (instrument branch)
+    pass
+
+
+def test_budget_stop_while_tuning_keeps_the_reading():
+    from microscopy.measure import sharpen
+
+    inst = FakeInstrument.for_challenge("um-asic-m1-width", 1)
+
+    def refuse(**_):
+        raise RunBudgetSpent("2 actions left")
+
+    inst.set = refuse
+    fa = {"ok": True, "sigma_px": 9.0, "W_px": 40.0, "value": 1.0}
+    log, out = sharpen.sharpen(inst, fa, lambda im, px: {"ok": True, "sigma_px": 1.0, "W_px": 40.0}, 0.03)
+    assert out is fa and sharpen.spent(log)
+
+
+def test_other_runtime_errors_are_not_swallowed():
+    from microscopy.measure import sharpen
+
+    inst = FakeInstrument.for_challenge("um-asic-m1-width", 1)
+
+    def broken(**_):
+        raise RuntimeError("bug")
+
+    inst.set = broken
+    with pytest.raises(RuntimeError, match="bug"):
+        sharpen.sharpen(inst, {"ok": True, "sigma_px": 9.0, "W_px": 40.0}, lambda im, px: {}, 0.03)

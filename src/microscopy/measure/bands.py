@@ -107,8 +107,10 @@ def solve_cladding(inst: Instrument) -> Result:
     img, ro = m._frame(inst, "frame A")
     fa = cladding_frame(img, m._pixel(ro))
     t2, fa = sharpen.sharpen(inst, fa, cladding_frame, tol)
-    img, ro = m._frame(inst, "frame B")
-    frames = [fa, cladding_frame(img, m._pixel(ro))]
+    frames = [fa]
+    if not sharpen.spent(t2):  # budget spent while tuning: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(cladding_frame(img, m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, f"band fits failed ({frames[0].get('why')})", debug={"frames": frames})

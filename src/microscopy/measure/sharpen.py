@@ -28,6 +28,21 @@ def _api():
     return m
 
 
+BUDGET = "run budget spent"  # log entry: the instrument refused a write (RunBudgetSpent); fa is the last good reading
+
+
+def budget_spent(e: BaseException) -> bool:
+    """The instrument's RunBudgetSpent (a RuntimeError, on the instrument branch), matched by name so this module does
+    not depend on that class existing; any other error is not a budget stop."""
+    return any(c.__name__ == "RunBudgetSpent" for c in type(e).__mro__)
+
+
+def spent(log: list[dict]) -> bool:
+    """True if tuning stopped because the run budget is spent: the controls may sit at a probe value, so the caller
+    should answer from the reading it has (no frame B at these settings)."""
+    return any(t.get("control") == BUDGET for t in log)
+
+
 def tune(inst: Instrument, control: str, step: float, cost0: float, frame_fn: FrameFn) -> dict:
     """Probe one control at +-step; fit a parabola to the cost and set its vertex (within +-2 steps)."""
     m = _api()
@@ -64,7 +79,13 @@ def sharpen(inst: Instrument, fa: dict, frame_fn: FrameFn, tol: float) -> tuple[
     for control, step in (("focus", 40e-6), ("stigY", 0.2), ("stigX", 0.2)):
         if not fa.get("ok") or fa["sigma_px"] <= max(3.0, 2 * tol * fa["W_px"]):
             break
-        log.append(tune(inst, control, step, _cost(fa), frame_fn))
-        img, ro = m._frame(inst, f"frame after {control}")
-        fa = frame_fn(img, m._pixel(ro))
+        try:
+            log.append(tune(inst, control, step, _cost(fa), frame_fn))
+            img, ro = m._frame(inst, f"frame after {control}")
+            fa = frame_fn(img, m._pixel(ro))
+        except RuntimeError as e:  # out of writes or time: keep the reading we have
+            if not budget_spent(e):
+                raise
+            log.append({"control": BUDGET, "why": str(e)})
+            break
     return log, fa

@@ -42,7 +42,7 @@ def fold_frame(img: np.ndarray, pixel: float, min_px: float, max_px: float) -> d
     if lat is None:
         return {"ok": False, "why": "no lattice"}
     a = np.asarray(img, np.float64)
-    pre = lattice._prep(img)
+    pre = lat.prep if lat.prep is not None else lattice._prep(img)  # measure_lattice computed it already
     k1, k2 = _kvecs(lat)
     k1 = lattice._refine(pre, k1, 2e-4)
     k2 = lattice._refine(pre, k2, 2e-4)
@@ -122,8 +122,10 @@ def solve_pillar(inst: Instrument) -> Result:
     img, ro = m._frame(inst, "frame A")
     fa = frame_fn(img, m._pixel(ro))
     t2, fa = sharpen.sharpen(inst, fa, frame_fn, tol)
-    img, ro = m._frame(inst, "frame B")
-    frames = [fa, frame_fn(img, m._pixel(ro))]
+    frames = [fa]
+    if not sharpen.spent(t2):  # budget spent while tuning: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(frame_fn(img, m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, f"fold failed ({frames[0].get('why')})", debug={"frames": frames, "focus": foc,

@@ -31,6 +31,7 @@ class Lattice:
     comb_x: float = float("nan")  # px, estimator B along k_x
     comb_y: float = float("nan")
     notes: list[str] = field(default_factory=list)
+    prep: np.ndarray | None = field(default=None, repr=False, compare=False)  # _prep(img), for callers that need it
 
 
 def _prep(img: np.ndarray) -> np.ndarray:
@@ -144,7 +145,7 @@ def measure_lattice(img: np.ndarray, min_px: float, max_px: float) -> Lattice | 
     else:
         kx, ky = k2r, k1r
     lat = Lattice(1 / float(np.hypot(*kx)), 1 / float(np.hypot(*ky)), ang1, float(snr[fam].max()),
-                  float(ortho), bool(diag_ok), bool(sub), notes=notes)
+                  float(ortho), bool(diag_ok), bool(sub), notes=notes, prep=a)
     flat = np.asarray(img, np.float64)
     flat = flat - ndimage.gaussian_filter(flat, 64)  # shared by both combs (it was computed once per comb)
     lat.comb_x = _projection_comb(img, kx, flat)

@@ -76,8 +76,10 @@ def solve_duty(inst: Instrument) -> Result:
     img, ro = m._frame(inst, "frame A")
     fa = duty_frame(img, m._pixel(ro))
     tuned, fa = sharpen.sharpen(inst, {**fa, "cost": harmonic_cost(img, m._pixel(ro), P0)}, tune_fn, tol)
-    img, ro = m._frame(inst, "frame B")
-    frames = [fa, duty_frame(img, m._pixel(ro))]
+    frames = [fa]
+    if not sharpen.spent(tuned):  # budget spent while tuning: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(duty_frame(img, m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, f"no tooth fits ({frames[0].get('why')})", debug={"frames": frames, "P0": P0})

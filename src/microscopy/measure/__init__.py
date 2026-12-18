@@ -52,6 +52,13 @@ FOCUS_DWELL = 6e-7
 MEASURE_DWELL = 1.5e-6
 
 
+# One frame, not an A/B pair, for the stable measurements (um-mems-pitch, um-lens-period, um-lens-diameter); a second
+# frame is taken only if the first one fails. Full pipeline on the fake, 8 dev seeds: the first frame alone passes
+# the same cases with the same mean q (+-0.002) as the A/B mean. Recorded live stage frames, A vs B where both were
+# accepted: lens diameter 0.00-0.01 % (5 pairs, one scored correct), mems pitch 0.00 %, lens period 0.09 % (tolerances
+# 1-1.5 %). The repeat frame costs one round trip (~2.7 s live). The other solvers keep frame B: on real frames A and B
+# disagreed by 3-74 % where those solvers were wrong (spiral, cladding, duty, ASIC, pillar), the only in-run warning.
+
 # ---- instrument helpers -------------------------------------------------------------------------------------------
 
 class _Known:
@@ -460,8 +467,9 @@ def solve_mems_pitch(inst: Instrument) -> Result:
             img, ro = _frame(inst, "frame A")
             m = _mems_pitch_frame(img, _pixel(ro))
     frames = [m]
-    img_b, ro_b = _frame(inst, "frame B")
-    frames.append(_mems_pitch_frame(img_b, _pixel(ro_b)))
+    if not m.get("ok"):  # one frame (see the note above _Known); a second only if the first failed
+        img_b, ro_b = _frame(inst, "frame B")
+        frames.append(_mems_pitch_frame(img_b, _pixel(ro_b)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, "no comb edges found", debug={"frames": frames})
@@ -471,7 +479,6 @@ def solve_mems_pitch(inst: Instrument) -> Result:
     tol = 0.01
     g.check("G3 motif", f0["motif"].get(4, math.inf) <= 1.5 and 3.3 <= f0["edges_per_period"] <= 4.7)
     g.check("G4 sampling", f0["periods_in_view"] >= 8 and f0["min_interval_px"] >= 8)
-    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
     g.check("G7 precision", f0["se_px"] / f0["P_px"] <= tol / 4 and f0["rms_px"] <= 0.5 * 2)
     g.check("G8 acf", abs(f0["P_acf_px"] - f0["P_px"]) / f0["P_px"] <= tol / 3)
     g.check("G9 plausible", 4e-6 < value < 6e-5)
@@ -615,6 +622,8 @@ def solve_lens_period(inst: Instrument) -> Result:
     foc, _ = lattice_focus_frame(inst, min_px, max_px, then={"dwell": 1e-6})  # measurement dwell on its last write
     frames, lats = [], []
     for name in ("frame A", "frame B"):
+        if frames and frames[0] is not None:
+            break  # one frame (see the note above _Known); a second only if the first failed
         im, r = _frame(inst, name)
         lat = measure_lattice(im, min_px, max_px)
         p = _pixel(r)
@@ -635,7 +644,6 @@ def solve_lens_period(inst: Instrument) -> Result:
     f0 = good[0]
     g.check("G3 square", abs(f0["ortho_err_deg"]) <= 1.5 and f0["diag_ok"])
     g.check("G3b no sub-harmonic", not f0["subharmonic"])
-    g.check("G6 A/B", len(good) == 2 and abs(good[0]["a_x"] - good[1]["a_x"]) / a <= 0.002)
     g.check("G8 isotropy", iso)
     cb = np.nanmean([f0["comb_x"], f0["comb_y"]])
     g.check("G8 comb", math.isfinite(cb) and abs(cb - a) / a <= tol / 3)
@@ -647,6 +655,13 @@ def solve_lens_period(inst: Instrument) -> Result:
 
 # ---- um-lens-diameter ----------------------------------------------------------------------------------------------
 
+# Rim rays per circle fit (each ray is one erf fit; 720 rays: 2.6-3.1 s per live frame). On the same frames, 360 rays vs
+# 720: recorded live lens frames (3 scored, 3 sandbox) radius within 0.043 px of ~300 px (0.014 %, tolerance 1 %),
+# same rim rms (0.35-0.49 px); fake seeds 1-4, 6-9, 11-14 within 0.01 %, mean |error| 5.0e-4 vs 5.2e-4 with 720. Half
+# the CPU. The 1 mm view only sizes the next view and the 2 % coarse gate: 180 rays (within 0.043 px live too).
+RAYS, RAYS_COARSE = 360, 180
+
+
 def solve_lens_diameter(inst: Instrument) -> Result:
     g = Gates()
     hfw0 = FOV_M["um-lens-diameter"]
@@ -656,7 +671,7 @@ def solve_lens_diameter(inst: Instrument) -> Result:
     c = discmod.coarse_disc(img)
     if c is None:
         return Result({}, 0.0, "no disc in the 1 mm view")
-    cd = discmod.measure_disc(img, c) or c
+    cd = discmod.measure_disc(img, c, n_rays=RAYS_COARSE) or c
     D0 = 2 * cd.r * p0
     # whole lens in frame with margin: hfw = 1.7 D, and the frame height (0.75 hfw) must hold D with 5 % margin
     hfw = max(1.7 * D0, D0 / 0.75 * 1.1)
@@ -673,9 +688,11 @@ def solve_lens_diameter(inst: Instrument) -> Result:
         _set(inst, "lens view", mag=0.127 / hfw, dwell=1.5e-6)
     vals, frames = [], []
     for name in ("frame A", "frame B"):
+        if vals:
+            break  # one frame (see the note above _Known); a second only if the first failed
         im, r = _frame(inst, name)
         p = _pixel(r)
-        d = discmod.measure_disc(im)
+        d = discmod.measure_disc(im, n_rays=RAYS)
         if d is None or not math.isfinite(d.r):
             frames.append(None)
             continue
@@ -688,9 +705,8 @@ def solve_lens_diameter(inst: Instrument) -> Result:
         else float(np.median(vals))
     f0 = next(f for f in frames if f)
     tol = 0.01
-    g.check("G4 rays", f0["rays"] >= 600 * 0.5 and f0["gap_deg"] <= 30)
+    g.check("G4 rays", f0["rays"] >= RAYS * 300 / 720 and f0["gap_deg"] <= 30)  # 300 of 720 before
     g.check("G5 sharp", f0["sigma_px"] <= 2.5)
-    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= 0.0025)
     g.check("G7 rim rms", f0["rms_um"] <= max(0.45, 0.6 * f0["pixel"] * 1e6))
     g.check("G8 profile", math.isfinite(f0["D_prof"]) and abs(f0["D_prof"] - f0["D"]) / f0["D"] <= tol / 3)
     g.check("G8 coarse", abs(D0 - value) / value <= 0.02)

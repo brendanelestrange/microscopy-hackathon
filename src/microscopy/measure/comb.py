@@ -333,13 +333,20 @@ def solve_comb(inst: Instrument, quantity: str) -> Result:
     # 100 nm (sigma 1.8-2.4 px) reads the gap -2 % by rim-box and -7 % by jumps. The two readings part as blur
     # grows (0.3 % sharp, 5-7 % at +100 nm), so while they differ by more than tol / 2, tune as sharpen does.
     for control, step in (("focus", 40e-6), ("stigY", 0.2), ("stigX", 0.2)):
-        if not fa.get("ok") or not methods_diff(fa, quantity) > tol / 2:
+        if sharpen.spent(tuned) or not fa.get("ok") or not methods_diff(fa, quantity) > tol / 2:
             break
-        tuned.append(sharpen.tune(inst, control, step, float(fa["sigma_px"]) ** 2, frame_fn))
-        img, ro = m._frame(inst, f"frame after {control}")
-        fa = frame_fn(img, m._pixel(ro))
-    img, ro = m._frame(inst, "frame B")
-    frames = [fa, frame_fn(img, m._pixel(ro))]
+        try:
+            tuned.append(sharpen.tune(inst, control, step, float(fa["sigma_px"]) ** 2, frame_fn))
+            img, ro = m._frame(inst, f"frame after {control}")
+            fa = frame_fn(img, m._pixel(ro))
+        except RuntimeError as e:  # out of writes or time: keep the reading we have
+            if not sharpen.budget_spent(e):
+                raise
+            tuned.append({"control": sharpen.BUDGET, "why": str(e)})
+    frames = [fa]
+    if not sharpen.spent(tuned):  # else the controls may sit at a probe value: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(frame_fn(img, m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     key = "width_px" if quantity == "width" else "gap_px"
     trace.emit("measure", "comb", params={"P_um": P * 1e6, "P_from": p_from, "hfw_um": hfw * 1e6, "tuned": tuned,
