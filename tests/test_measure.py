@@ -211,3 +211,21 @@ def test_lattice_rows_when_astigmatism_leaves_one_diagonal():
     assert lat is not None
     assert abs(lat.a_x / a - 1) < 0.005 and abs(lat.a_y / a - 1) < 0.005
     assert any("diagonals" in n for n in lat.notes)
+
+
+def test_duty_rimmed_teeth_reads_wall_to_wall():
+    """Live-like teeth: plateau with a bright rim at each wall, trench with a shadow at each foot (seed-1 sandbox look).
+    The tooth is wall to wall, not one rim."""
+    rng = np.random.default_rng(3)
+    P, d = 90.0, 0.55
+    x = np.arange(1024) % P
+    prof = np.where(x < d * P, 0.6, 0.35)
+    prof = np.where((x < 5) | ((x > d * P - 5) & (x < d * P)), 1.0, prof)  # rims inside the tooth
+    prof = np.where(((x >= d * P) & (x < d * P + 6)) | (x > P - 6), 0.1, prof)  # shadows inside the trench
+    img = ndimage.gaussian_filter1d(np.tile(prof, (768, 1)), 2.0, axis=1) + rng.normal(0, 0.05, (768, 1024))
+    f = duty.fold_duty_frame(img, 1e-8)
+    assert f["ok"] and not f["lying"]
+    assert f["duty"] == pytest.approx(d, rel=0.02)
+    assert f["P_px"] == pytest.approx(P, rel=0.005)
+    assert duty.fold_duty_frame(img.T, 1e-8)["duty"] == pytest.approx(d, rel=0.02)  # teeth lying: same reading
+    assert duty.duty_frame(img, 1e-8)["duty"] == pytest.approx(d, rel=0.03)
