@@ -58,6 +58,21 @@ STIG_SHIFT_GOOD_ENOUGH_PX = 0.1
 
 # ---- align: focus (align/focus.py) ----------------------------------------
 FOCUS_MIN_SIGNIFICANCE = 4.0  # real frames: empty views stay below 1, a pad 1.2 mm out of focus gives 4, in focus 29
+# locate's focus search (focus.focus_target / bracket_search) starts from the stage wd readout, not from the focus:
+# every scored challenge starts 0.3-0.65 mm out of focus. In-focus setting minus wd in the 16 scored runs of
+# 2026-12-17 (locate sweep; the measure stage's own focus where it ran, at 30 um after the stigmator): 14 runs
+# -0.02 to -0.19 mm (median -0.08); um-asic-m3-width +0.55 / +0.75 mm; um-pic-spiral-pitch's locate sweep
+# ran off to +0.7 mm, its measure stage found -0.13 to -0.17 mm. Sandbox autofocus at the 100x map (fixtures/mini,
+# seed 1, coarse at that view): asic +0.04, photonic -0.09, metalens +0.11, soimems -0.32 mm.
+# So: 5 readings 0.1 mm apart over wd -0.3 .. +0.1 mm, step on past an end while it still scores high (m3), then a
+# reading 25 um either side of the parabola's peak. Simulated on score curves fitted to the 29 recorded real locate
+# sweeps (scripts/focus_sim.py): median error 15 um with 7.3 images, the old +-1 mm 5 + 3 + 3 search 22 um with 10.
+FOCUS_WD_OFFSET_M = -100e-6
+FOCUS_STEP_M = 100e-6
+FOCUS_POINTS = 5
+FOCUS_FINE_M = 25e-6  # about the old third round's spacing (31 um)
+FOCUS_END_RATIO = 0.5  # keep stepping past an end that still scores this share of the best (bracket_search)
+FOCUS_MAX_LOOKS = 13  # 13 images + 1 final write: never more writes than the old 11-image autofocus + its move
 
 # ---- locate: stage map (locate/overview.py) -------------------------------
 OVERVIEW_MAG = 100.0  # lowest the control allows: one frame is 1.27 x 0.95 mm

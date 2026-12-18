@@ -54,7 +54,7 @@ def test_target_ends_up_inside_the_view_measure_uses(cid):
     assert miss_m(cid, res.answer["x"], res.answer["y"]) < measure.FOV_M[cid] / 2
     stage = inst.readouts()["stage"]
     assert (stage["x"], stage["y"]) == pytest.approx((res.answer["x"], res.answer["y"]))  # left on the target
-    assert inst.ledger.writes - writes <= 16  # 3 to get there, 12 to focus
+    assert inst.ledger.writes - writes <= 2 + config.FOCUS_MAX_LOOKS + 1  # map, one per focus image, final focus
 
 
 @pytest.mark.parametrize("cid", challenges.challenge_ids())

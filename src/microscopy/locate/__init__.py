@@ -12,7 +12,8 @@ Pixel -> stage at srot=0, rot=0, tilt=0: dX = -(u-512)*pixel, dY = -(v-384)*pixe
 
 import numpy as np
 
-from microscopy import align, config, trace
+from microscopy import config, trace
+from microscopy.align.focus import focus_target
 from microscopy.challenges import spec_for
 from microscopy.instrument import Instrument
 from microscopy.locate.detect import Candidate, find_candidates
@@ -41,19 +42,22 @@ def _salient_spot(stage_map: StageMap) -> Candidate:
 def solve(inst: Instrument, briefing: Briefing) -> Result:
     """Answer: {"x": metres, "y": metres}. Map the stage, recognise the target by shape, drive there, focus.
 
-    Up to 4 writes to get there and about 12 to focus. Focusing happens here because the target is the first place with
-    edges to focus on, and measure does not focus by itself.
+    Writes: 2 for the map (the beam settings ride on the first), then one per focus image (the move onto the target
+    rides on the first) and one to set the focus: 10 when the focus window holds the peak (was 16). Focusing happens
+    here because the target is the first place with edges to focus on.
     """
     spec = spec_for(briefing)
     beam = {} if spec.challenge_id in config.LOCATE_KEEP_BEAM else config.LOCATE_BEAM.get(spec.specimen, {})
-    if beam:
-        keep_trying(lambda: inst.set(**beam), "beam settings for locating")
-    stage_map = take_overview(inst)
+    stage_map = take_overview(inst, first=beam)
     found = find_target(stage_map, spec)
     best = found or _salient_spot(stage_map)
     x, y = (float(np.clip(p, -STAGE_LIM, STAGE_LIM)) for p in (best.stage_x, best.stage_y))
-    keep_trying(lambda: inst.set(stageX=x, stageY=y, mag=0.127 / config.FOCUS_FOV_M), "moving to the target")
-    focus_score = align.autofocus(inst)
+    ro = stage_map.readouts
+    if "focus" not in ro:
+        ro = keep_trying(inst.readouts, "reading the focus")
+    wd = (ro.get("stage") or {}).get("wd")
+    focus_score = focus_target(inst, float(ro["focus"]), None if wd is None else float(wd),
+                               first={"stageX": x, "stageY": y, "mag": 0.127 / config.FOCUS_FOV_M})
     if found:
         why = f"recognised {spec.feature} by shape (match {best.score:.2f}); position not refined, uncalibrated"
     else:
