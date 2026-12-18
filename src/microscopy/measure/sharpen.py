@@ -87,5 +87,6 @@ def sharpen(inst: Instrument, fa: dict, frame_fn: FrameFn, tol: float) -> tuple[
             if not budget_spent(e):
                 raise
             log.append({"control": BUDGET, "why": str(e)})
+            m.note_budget(inst, str(e))
             break
     return log, fa

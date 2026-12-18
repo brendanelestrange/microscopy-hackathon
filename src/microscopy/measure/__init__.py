@@ -72,6 +72,19 @@ class _Known:
     def __init__(self) -> None:
         self.values: dict = {}
         self.full = False  # values holds a complete GET /controls (plus later sets)
+        self.budget = ""  # set when the instrument refused a tuning write (RunBudgetSpent): see note_budget
+
+
+def note_budget(inst: Instrument, why: str) -> None:
+    """Record that tuning stopped on a spent run budget; solve() then caps the confidence (see BUDGET_CONFIDENCE)."""
+    known = _KNOWN.get(id(inst))
+    if known is not None:
+        known.budget = why
+
+
+# A reading kept because the run budget stopped the tuning failed the check that started it (blur above sharpen's bar,
+# where box fits drift ~1.5 % at twice the bar; or the MEMS edge methods more than tol / 2 apart): at most this.
+BUDGET_CONFIDENCE = 0.5
 
 
 _KNOWN: dict[int, _Known] = {}  # id(inst) -> known controls, only while solve() runs on that instrument
@@ -785,13 +798,16 @@ def solve(inst: Instrument, briefing: Briefing) -> Result:
     if fn is None:
         res = Result({}, 0.0, f"{spec.challenge_id}: not built yet on this branch (strategy written, no code)")
     else:
-        _KNOWN[id(inst)] = _Known()  # this solve's control values (see _Known)
+        known = _KNOWN[id(inst)] = _Known()  # this solve's control values (see _Known)
         try:
             res = fn(inst)
         except Exception as e:  # noqa: BLE001 - one analysis bug must not cost the run; the orchestrator submits
             res = Result({}, 0.0, f"{spec.challenge_id}: measure failed ({type(e).__name__}: {e})")
         finally:
             _KNOWN.pop(id(inst), None)
+        if known.budget and res.answer:
+            res.confidence = min(res.confidence, BUDGET_CONFIDENCE)
+            res.why += f"; run budget spent while tuning ({known.budget}): answer from the last reading before it"
     trace.result("measure", res)
     return res
 

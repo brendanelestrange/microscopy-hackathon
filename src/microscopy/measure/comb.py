@@ -343,6 +343,7 @@ def solve_comb(inst: Instrument, quantity: str) -> Result:
             if not sharpen.budget_spent(e):
                 raise
             tuned.append({"control": sharpen.BUDGET, "why": str(e)})
+            m.note_budget(inst, str(e))
     frames = [fa]
     if not sharpen.spent(tuned):  # else the controls may sit at a probe value: answer from fa alone
         img, ro = m._frame(inst, "frame B")

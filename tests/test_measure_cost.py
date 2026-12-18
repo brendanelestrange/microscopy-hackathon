@@ -99,3 +99,21 @@ def test_other_runtime_errors_are_not_swallowed():
     inst.set = broken
     with pytest.raises(RuntimeError, match="bug"):
         sharpen.sharpen(inst, {"ok": True, "sigma_px": 9.0, "W_px": 40.0}, lambda im, px: {}, 0.03)
+
+
+def test_budget_stop_in_solve_answers_with_capped_confidence():
+    cid = "um-mems-width"
+    inst = FakeInstrument.for_challenge(cid, 1)
+    truth.go_to_target(inst, cid)  # not aligned: blur is high, so sharpen tunes
+    orig, n = inst.set, [0]
+
+    def limited(**kw):
+        n[0] += 1
+        if n[0] > 6:
+            raise RunBudgetSpent("2 actions left")
+        return orig(**kw)
+
+    inst.set = limited
+    res = measure.solve(inst, challenges.briefing(cid))
+    assert res.answer.get("value") and res.confidence <= measure.BUDGET_CONFIDENCE
+    assert "run budget spent" in res.why
