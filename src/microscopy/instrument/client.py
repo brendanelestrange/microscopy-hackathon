@@ -19,6 +19,12 @@ from microscopy import config
 DEFAULT_URL = "https://virtual-sem-hackathon.bracara-photonics.com"
 WRITE_CALLS = {"set", "act", "submit"}  # count against the run's action budget; wait does not
 NOT_IDEMPOTENT = {"act"}  # resent only if the request surely never reached the server
+HTTP_REQUESTS = {"acquire": 3}  # HTTP requests per call, for the rate limiter (acquire: readouts? + wait + image)
+FRAME_MARGIN_S = 0.05  # extra instrument time after a frame, as semtwin's Session.acquire
+# Controls that cannot change the frame time (scan time = pixels x dwell). Setting any other key forgets the cached
+# frame time; acquire also checks the frame time the wait reports, so a wrong entry here costs one extra wait, not a frame.
+FRAME_TIME_SAFE = {"focus", "stigX", "stigY", "stageX", "stageY", "mag", "srot", "rot", "tilt", "brightness",
+                   "contrast", "gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY", "bsX", "bsY"}
 
 
 def _transport_error(e: BaseException) -> tuple[bool, bool]:
@@ -83,6 +89,11 @@ class TouchAlarmRisk(RuntimeError):
     """Raised instead of sending a change that could trip the touch alarm."""
 
 
+class RunBudgetSpent(RuntimeError):
+    """Raised instead of sending a request the run cannot afford: past the stop time, or a write that would leave no
+    action for the submit. Stages do not catch it, so the stage fails soft and `finalize` still submits."""
+
+
 @dataclass
 class Ledger:
     """Running totals the orchestrator and dashboard read."""
@@ -91,10 +102,18 @@ class Ledger:
     requests: int = 0
     writes: int = 0
     images: int = 0
+    calls: dict[str, int] = field(default_factory=dict)  # requests per call kind (acquire, set, wait, readouts, ...)
+    maybe_writes: int = 0  # writes that failed after reaching the server (e.g. 422 refused): it may count them
     dose_est_C: float = 0.0  # our estimate: probeCurrent * frameTime per acquire
     touch_alarms: int = 0
     retries: int = 0  # requests resent after a retryable error
     stalled_s: float = 0.0  # wall time lost to failed requests + retry pauses
+    # Where the time goes. The server counts wall time minus its engine waits, so what counts is mostly OUR side:
+    # client_s (our code between requests), limiter_s and the non-engine part of call_s (network, server overhead).
+    call_s: float = 0.0  # inside requests (the session's HTTP calls; offline: the fake's rendering)
+    calls_s: dict[str, float] = field(default_factory=dict)  # call_s per call kind
+    limiter_s: float = 0.0  # our rate limiter's sleeps
+    retry_pause_s: float = 0.0  # sleeps before resending a failed request
     events: list[dict] = field(default_factory=list)
     run: dict | None = None  # latest server-side run budget (scored runs only)
     sink: Any = field(default=None, repr=False)  # callable(kind, data): Instrument routes it to microscopy.trace
@@ -103,10 +122,25 @@ class Ledger:
     def elapsed_s(self) -> float:
         return time.monotonic() - self.started
 
+    @property
+    def run_s(self) -> float:
+        """Time that counts for the score: the server's run clock if a reply reported it, else our own. Ours runs
+        ahead of the server's (it leaves out time spent waiting for its engine), so ours is the safe side."""
+        return float((self.run or {}).get("time_used", self.elapsed_s))
+
+    @property
+    def client_s(self) -> float:
+        """Wall time outside requests and our own sleeps: our code (solvers, tracing, LLM calls) between requests."""
+        return max(self.elapsed_s - self.call_s - self.limiter_s - self.retry_pause_s, 0.0)
+
     def snapshot(self) -> dict:
+        run = self.run or {}
         return {"requests": self.requests, "writes": self.writes, "images": self.images,
                 "touch_alarms": self.touch_alarms, "retries": self.retries,
-                "stalled_s": round(self.stalled_s, 3), "elapsed_s": round(self.elapsed_s, 3)}
+                "stalled_s": round(self.stalled_s, 3), "elapsed_s": round(self.elapsed_s, 3), "calls": dict(self.calls),
+                "call_s": round(self.call_s, 3), "client_s": round(self.client_s, 3), "limiter_s": round(self.limiter_s, 3),
+                "calls_s": {k: round(v, 3) for k, v in self.calls_s.items()},
+                "time_used": run.get("time_used"), "wall_used": run.get("wall_used")}
 
     def log(self, kind: str, **data: Any) -> None:
         """Record an event. `module=`, `image=`, `confidence=`, `why=` are trace fields (see microscopy.trace)."""
@@ -119,7 +153,12 @@ class Ledger:
 class Instrument:
     def __init__(self, session: RawSession, max_rps: float = 15.0, wd_margin_m: float = 2e-4) -> None:
         self.s = session
-        self.min_interval_s = 1.0 / max_rps  # server allows 20/s; stay under it
+        # Token bucket: the server allows 20 requests/s with bursts of 40. We refill at max_rps and hold up to
+        # RATE_BURST tokens, so a request only waits once a burst is used up (the old fixed 1/max_rps gap per request
+        # could wait even when the server would have taken it).
+        self.max_rps = max_rps
+        self._tokens = float(config.RATE_BURST)
+        self._refilled = time.monotonic()
         self.wd_margin_m = wd_margin_m  # keep wd at least this far above wdMin
         self.ledger = Ledger()
         self.ledger.sink = self._trace
@@ -127,8 +166,14 @@ class Instrument:
         self.retry_until_s = config.RETRY_UNTIL_S
         # Actions refused locally (the harness blocks the sandbox autos while a solver runs, to mimic a scored run).
         self.blocked_actions: set[str] = set()
-        self._last = 0.0
         self._alarm_was_on = False
+        self._frame_time: float | None = None  # last frameTime the server reported; None = unknown
+        # Run budget guard (see _guard): on by itself in a scored run; orchestrator.run_stages turns it on for sandbox
+        # and offline runs too. Off for data-collection scripts, whose sandbox sessions run longer than one challenge.
+        self.budget_guard = isinstance(getattr(session, "challenge", None), dict)
+        # With the guard on, every request but submit is refused once ledger.run_s passes this (the orchestrator lowers
+        # it for the stages before the last one), so no stage can run the clock out before the submit.
+        self.stop_at_s = config.HARD_STOP_S
 
     def _trace(self, kind: str, data: dict) -> None:
         from microscopy import trace
@@ -140,21 +185,52 @@ class Instrument:
         trace.get().emit(module, kind, params=data, image=image, confidence=confidence, why=why,
                          ledger=self.ledger.snapshot(), dose_C=self.ledger.dose_est_C)
 
+    # ---- budget -----------------------------------------------------------
+    def action_budget(self) -> int:
+        """Actions (set/act/submit) the run allows: the scored run's challenge entry says so, else ACTION_BUDGET."""
+        ch = getattr(self.s, "challenge", None)
+        budget = (ch.get("budget") or {}).get("actions") if isinstance(ch, dict) else None
+        return int(budget) if isinstance(budget, (int, float)) and budget > 0 else config.ACTION_BUDGET
+
+    def writes_left(self) -> int:
+        """Non-submit writes still allowed: the last ACTION_RESERVE actions are kept for the submit."""
+        used = self.ledger.writes + self.ledger.maybe_writes
+        return max(self.action_budget() - config.ACTION_RESERVE - used, 0)
+
+    def _guard(self, name: str) -> None:
+        """Refuse a request the run cannot afford (RunBudgetSpent). submit is never refused."""
+        if name == "submit" or not self.budget_guard:
+            return
+        t = self.ledger.run_s
+        if t >= self.stop_at_s:
+            why = f"run clock {t:.0f} s reached the stop at {self.stop_at_s:.0f} s"
+        elif name in WRITE_CALLS and self.writes_left() <= 0:
+            why = (f"{self.ledger.writes + self.ledger.maybe_writes} of {self.action_budget()} actions used; "
+                   f"the last {config.ACTION_RESERVE} are kept for the submit")
+        else:
+            return
+        self.ledger.log("budget_guard", call=name, why=why)
+        raise RunBudgetSpent(f"{name} refused: {why}")
+
     # ---- plumbing ---------------------------------------------------------
     def _call(self, name: str, fn, *args, **kwargs):
         """Send one request. A busy server never ends the run: retryable errors are resent (no attempt
-        limit) until retry_until_s (SUBMIT_RETRY_UNTIL_S for submit); only then the error is raised."""
+        limit) until retry_until_s (SUBMIT_RETRY_UNTIL_S for submit); only then the error is raised.
+        A request the run's time or action budget cannot afford is not sent (RunBudgetSpent)."""
+        self._guard(name)
         until_s = config.SUBMIT_RETRY_UNTIL_S if name == "submit" else self.retry_until_s
         while True:
-            wait = self.min_interval_s - (time.monotonic() - self._last)
-            if wait > 0:
-                time.sleep(wait)
-            t0 = self._last = time.monotonic()
+            self._take(HTTP_REQUESTS.get(name, 1))
+            t0 = time.monotonic()
             self.ledger.requests += 1
+            self.ledger.calls[name] = self.ledger.calls.get(name, 0) + 1
             try:
                 out = fn(*args, **kwargs)
             except Exception as e:  # semtwin.TwinError carries status, code, retry_after
+                self._timed(name, t0)
                 status, code = getattr(e, "status", None), getattr(e, "code", None)
+                if name in WRITE_CALLS and status not in (429, 503) and not _transport_error(e)[1]:
+                    self.ledger.maybe_writes += 1  # reached the server, which may have counted it (live: 422 refused)
                 pause = retry_pause(name, e)
                 left_s = until_s - self.ledger.elapsed_s
                 if pause is not None and left_s > 0:
@@ -164,22 +240,42 @@ class Instrument:
                         self.ledger.log("retry", call=name, status=status, code=code or type(e).__name__,
                                         pause_s=round(pause, 2), call_s=round(time.monotonic() - t0, 2))
                     time.sleep(pause)
+                    self.ledger.retry_pause_s += pause
                     self.ledger.stalled_s += time.monotonic() - t0
                     continue
                 self.ledger.log("error", call=name, status=status, code=code or type(e).__name__,
                                 gave_up=pause is not None)
                 raise
+            self._timed(name, t0)
             if name in WRITE_CALLS:
                 self.ledger.writes += 1
             if isinstance(out, dict):
                 self._absorb(out)
             return out
 
+    def _take(self, n: int) -> None:
+        """Rate limiter: spend n tokens, sleeping only if the bucket is empty."""
+        now = time.monotonic()
+        self._tokens = min(float(config.RATE_BURST), self._tokens + (now - self._refilled) * self.max_rps)
+        self._refilled = now
+        self._tokens -= n
+        if self._tokens < 0:
+            pause = -self._tokens / self.max_rps
+            time.sleep(pause)
+            self.ledger.limiter_s += pause
+
+    def _timed(self, name: str, t0: float) -> None:
+        dt = time.monotonic() - t0
+        self.ledger.call_s += dt
+        self.ledger.calls_s[name] = self.ledger.calls_s.get(name, 0.0) + dt
+
     def _absorb(self, payload: dict) -> None:
         """Pick run budget + touch alarm out of any reply that carries them."""
         if run := payload.get("run"):
             self.ledger.run = run
         ro = payload.get("readouts", payload)
+        if ro.get("frameTime") is not None:
+            self._frame_time = float(ro["frameTime"])
         alarm = bool(ro.get("touchAlarm", False))
         if alarm and not self._alarm_was_on:
             self.ledger.touch_alarms += 1
@@ -201,8 +297,27 @@ class Instrument:
         """{"readouts": ..., "controls": ...} in one request."""
         return self._call("state", self.s.state)
 
+    def _scan(self) -> tuple[np.ndarray, dict]:
+        """One frame on the simulated clock without semtwin's extra /readouts call (live: ~0.19 s of ~1.75 s).
+
+        Session.acquire reads frameTime before every wait. We reuse the last frameTime the server reported, and the
+        wait's own readouts say whether the frame took longer: then we wait the rest before taking the image.
+        """
+        ft = self._frame_time if self._frame_time is not None else float(self.s.readouts()["frameTime"])
+        waited = min(ft + FRAME_MARGIN_S, 60.0)
+        reply = self.s.wait(waited)
+        self._absorb(reply)  # the whole reply: a scored run's `run` (time_used, wall_used) sits next to the readouts
+        ro = reply["readouts"]
+        need = min(float(ro.get("frameTime", ft)) + FRAME_MARGIN_S, 60.0)
+        if need > waited + 1e-9:
+            reply = self.s.wait(need - waited)
+            self._absorb(reply)
+            ro = reply["readouts"]
+        return self.s.image(), ro
+
     def acquire(self) -> tuple[np.ndarray, dict]:
-        img, ro = self._call("acquire", self.s.acquire)
+        fast = (getattr(self.s, "clock", None) or {}).get("mode") == "simulated" and hasattr(self.s, "image")
+        img, ro = self._call("acquire", self._scan if fast else self.s.acquire)
         self._absorb(ro)
         dose = float(ro.get("probeCurrent") or 0.0) * float(ro.get("frameTime") or 0.0)
         self.ledger.images += 1
@@ -219,6 +334,8 @@ class Instrument:
             wd_min = self.readouts().get("wdMin")
             if wd_min is not None and values["wd"] < wd_min + self.wd_margin_m:
                 raise TouchAlarmRisk(f"wd={values['wd']:.3e} too close to wdMin={wd_min:.3e}")
+        if not set(values) <= FRAME_TIME_SAFE:
+            self._frame_time = None
         out = self._call("set", self.s.set, **values)
         self.ledger.log("set", **values)
         return out
@@ -226,6 +343,7 @@ class Instrument:
     def act(self, name: str) -> dict:
         if name in self.blocked_actions:
             raise PermissionError(f"action {name!r} is locked in scored runs (blocked by the harness)")
+        self._frame_time = None  # an action may change the scan
         out = self._call("act", self.s.act, name)
         self.ledger.log("act", name=name)
         return out

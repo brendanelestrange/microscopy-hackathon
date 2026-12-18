@@ -41,7 +41,7 @@ from microscopy.measure.stig import MIN_CONTRAST, STIG_COARSE, best_stig, stig_c
 from microscopy.outage import keep_trying
 
 STIG_FOV_M = 30e-6  # stig shows here when it shows at all (live: 30 um sweeps peaked, measuring-view repeats did not)
-MAX_WRITES = 30  # contract with the agent's budget table (orchestrator/agent.py TOOL_WRITES["refocus"])
+MAX_WRITES = 30  # contract with the agent's budget table (config.TOOL_WRITES["refocus"])
 COARSE_SPAN, COARSE_STEPS = 160e-6, 9  # main's first autofocus; live moves reached 130-170 um
 NOSTIG_REFINE = 10e-6  # main's refine spacing after the coarse focus (40 um / 4)
 REFOCUS_STEP, REFOCUS_EXTRA = 20e-6, 2  # after the stig change: live moves -24..+37 um

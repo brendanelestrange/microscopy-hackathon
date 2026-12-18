@@ -65,7 +65,7 @@ def run_case(case: Case, module: str, out_dir: Path, mode: str = "scripted", ima
             inst.blocked_actions = set()
             live = case.source == "live"
             row.update(answer=res.answer, confidence=res.confidence, why=res.why, **metrics.cost(inst, live))
-            t_s = row["wall_s"] if live else row["est_live_s"]
+            t_s = row["t_s"]
             tgt = truth.target(inst, case.challenge_id)
             if module == "align":
                 row.update(metrics.align_metrics(inst, truth.column_errors(inst)))
