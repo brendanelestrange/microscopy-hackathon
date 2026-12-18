@@ -84,8 +84,10 @@ def timing(steps: list[tuple[int, list[str]]], names: dict[str, str]) -> str:
         if missing:
             raise SystemExit(f"shapes not found: {missing}")
         inner = "".join(effect(ids, names[n], k == 0) for k, n in enumerate(shapes))
-        groups.append(f'<p:par><p:cTn id="{next(ids)}" fill="hold"><p:stCondLst><p:cond delay="{start}"/></p:stCondLst>'
-                      f"<p:childTnLst>{inner}</p:childTnLst></p:cTn></p:par>")
+        groups.append(
+            f'<p:par><p:cTn id="{next(ids)}" fill="hold"><p:stCondLst><p:cond delay="{start}"/></p:stCondLst>'
+            f"<p:childTnLst>{inner}</p:childTnLst></p:cTn></p:par>"
+        )
     return (
         '<p:timing><p:tnLst><p:par><p:cTn id="1" dur="indefinite" restart="never" nodeType="tmRoot"><p:childTnLst>'
         '<p:seq concurrent="1" nextAc="seek"><p:cTn id="2" dur="indefinite" nodeType="mainSeq"><p:childTnLst>'
@@ -110,8 +112,11 @@ def main(src: str, dst: str) -> None:
         if "<p:timing>" in xml or "<p:transition" in xml:
             raise SystemExit(f"slide{n} already has timing/transition")
         add = '<p:transition spd="med"><p:fade/></p:transition>' + timing(steps, names)
-        xml = xml.replace("</p:clrMapOvr>", "</p:clrMapOvr>" + add, 1) if "</p:clrMapOvr>" in xml else \
-            xml.replace("</p:sld>", add + "</p:sld>")
+        xml = (
+            xml.replace("</p:clrMapOvr>", "</p:clrMapOvr>" + add, 1)
+            if "</p:clrMapOvr>" in xml
+            else xml.replace("</p:sld>", add + "</p:sld>")
+        )
         p.write_text(xml, encoding="utf-8")
     Path(dst).unlink(missing_ok=True)
     with zipfile.ZipFile(dst, "w", zipfile.ZIP_DEFLATED) as z:
