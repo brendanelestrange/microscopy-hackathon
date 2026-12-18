@@ -20,6 +20,19 @@ def test_find_window_left_edge_and_quarter_gutters():
     assert abs(w["band_px"] - band) <= 1
 
 
+def test_find_window_by_texture_when_the_die_is_as_bright_as_the_bands():
+    # focused live overviews: die and window at the same level, bands textured (moire along y in M1/M3, x in M2/M4)
+    img = 30000.0 + _noise((768, 1024), sd=150.0)
+    left, band = 420, 40
+    yy, xx = np.mgrid[200:520, 0:band]
+    for k in range(4):
+        stripes = np.sin(2 * np.pi * (yy if k % 2 == 0 else xx) / 5.0)
+        img[200:520, left + k * band:left + (k + 1) * band] += 3000.0 * stripes
+    w = asic.find_window(img)
+    assert w["ok"] and w["method"] == "texture"
+    assert abs(w["left"] - left) <= 6 and abs(w["right"] - (left + 4 * band)) <= 6
+
+
 def test_find_window_on_a_bare_die_is_too_small_to_pass_as_the_window():
     w = asic.find_window(16000.0 + _noise((768, 1024)))
     pixel = asic.WINDOW_HFW_M / 1024
