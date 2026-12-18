@@ -159,7 +159,8 @@ def outer_ring(img: np.ndarray, sq: Square, margin: int = 14) -> dict:
     if len(lo) < 10 or len(hi) < 10:
         return {"ok": False, "why": "no room outside the opening"}
     l2, r2 = int(lo[np.argmax(g[lo])]), int(hi[np.argmin(g[hi])])
-    noise = 1.4826 * float(np.median(np.abs(g - np.median(g)))) + 1e-9
+    out = np.concatenate([g[lo], g[hi]])  # the mottled opening is not noise: judge the ring steps against the outside
+    noise = 1.4826 * float(np.median(np.abs(out - np.median(out)))) + 1e-9
     left, right = l1 - l2, r2 - r1
     ok = min(g[l2], -g[r2]) / noise >= 2.5 and abs(left - right) <= 0.3 * max(left, right)
     return {"ok": bool(ok), "inner_px": r1 - l1, "outer_px": r2 - l2, "ring_px": (left, right),
@@ -185,8 +186,10 @@ def solve_pad(inst: Instrument) -> Result:
     for name in ("frame A", "frame B"):
         im, r = m._frame(inst, name)
         frames.append(pad_frame(im, m._pixel(r)))
-        sq2 = find_square(im)
-        ring = outer_ring(im, sq2) if sq2 is not None else {"ok": False, "why": "no square"}
+        # Live 2026-12-17 the pad was mottled mostly dark and failed find_square at the zoomed view; it was centred
+        # by then, so the coarse size around the frame centre starts the edge search just as well.
+        sq2 = find_square(im) or Square(im.shape[1] / 2, im.shape[0] / 2, D0 / m._pixel(r))
+        ring = outer_ring(im, sq2)
         ring["pixel"] = m._pixel(r)
         rings.append(ring)
     ok_rings = [q for q in rings if q["ok"]]
