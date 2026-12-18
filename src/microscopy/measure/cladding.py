@@ -167,8 +167,8 @@ def _runs(on: np.ndarray) -> list[tuple[int, int]]:
 def find_layout(img: np.ndarray, pixel: float, cos_t: float) -> dict:
     """Block box and the window's upper rim row in a wide frame at srot 0 (rows = across the tilt axis).
 
-    Block: the bright filled rectangle 20-70 um wide nearest the frame centre. Upper rim: the strongest row-profile
-    step above the block, through the block's columns, 5-45 um (on the specimen) away."""
+    Block: the bright filled rectangle 20-70 um wide nearest the frame centre. Rims: the strongest row-profile step
+    above and below the block, through the block's columns; the upper one carries the wall band."""
     a = np.asarray(img, dtype=float)
     a = ndimage.median_filter(a, 9)  # pixel noise and dust specks out; the block is >= 60 px across here
     base, top = np.percentile(a, 50), np.percentile(a, 99.8)
@@ -198,16 +198,21 @@ def find_layout(img: np.ndarray, pixel: float, cos_t: float) -> dict:
     raw = np.asarray(img, dtype=float)
     prof = ndimage.gaussian_filter1d(np.median(raw[:, u0 + 4:u1 - 4], axis=1), 1.0)
     grad = np.abs(np.gradient(prof))
-    lo = max(2, int(v0 - 45e-6 * cos_t / pixel))
-    hi = int(v0 - 5e-6 * cos_t / pixel)
-    if hi - lo < 4:
-        return {"ok": False, "why": "no room above the block for the window rim"}
-    seg = grad[lo:hi]
-    k = int(np.argmax(seg))
-    noise = float(np.median(seg)) + 1e-9
-    if seg[k] < 4 * noise:
-        return {"ok": False, "why": "no window rim above the block"}
-    return {"ok": True, "block": (int(v0), int(v1), int(u0), int(u1)), "rim_v": lo + k, "rim_snr": float(seg[k] / noise)}
+    noise = float(np.median(grad)) + 1e-9
+    rims = []
+    # The window encloses the block: a rim line above it and one below, 5-45 um (on the specimen) away. Asking for both
+    # keeps the offline fake's two bands from passing as a block (fake seed 3 did, with the upper rim alone).
+    for lo, hi in ((int(v0 - 45e-6 * cos_t / pixel), int(v0 - 5e-6 * cos_t / pixel)),
+                   (int(v1 + 5e-6 * cos_t / pixel), int(v1 + 45e-6 * cos_t / pixel))):
+        lo, hi = max(2, lo), min(grad.size - 2, hi)
+        if hi - lo < 4:
+            return {"ok": False, "why": "no room beside the block for the window rim"}
+        k = int(np.argmax(grad[lo:hi]))
+        if grad[lo + k] < 8 * noise:
+            return {"ok": False, "why": "no window rim on both sides of the block"}
+        rims.append(lo + k)
+    return {"ok": True, "block": (int(v0), int(v1), int(u0), int(u1)), "rim_v": rims[0], "rim_below_v": rims[1],
+            "rim_snr": float(grad[rims[0]] / noise)}
 
 
 EDGE_SEARCH_M = 4e-6  # the wide frame places an edge within ~0.6 um (seed 1); a scan footprint's rim lies >= 11 um off
