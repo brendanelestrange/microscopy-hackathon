@@ -95,3 +95,18 @@ LLM_FAST = True  # speed="fast": ~2.5x output speed at 2x price; wall clock coun
 LLM_MAX_TURNS = 40  # hard stop on agent loop iterations per run
 LLM_MAX_TOKENS = 16000
 LLM_IMAGE_MAX_PX = 512  # downscale frames before sending to Claude (tokens = latency)
+# Run align -> locate -> measure -> get_state before the first LLM call. In all 16 scored runs of 2026-12-17 Claude's
+# first 4 turns asked for exactly these (64 turns, 47 s of LLM latency, all on the scored clock).
+AGENT_PRELUDE = True
+# Worst-case actions per heavy agent tool; a tool is refused when it could leave fewer than MIN_WRITES_LEFT of the
+# 180 (orchestrator/agent.py). Live scored traces of 2026-12-17, max seen per call, rounded up: align 29, locate 16,
+# measure 31 (um-lens-pillar-diameter), autofocus 12, align_column 13. refocus is the measure module's contract
+# (measure/refocus.py MAX_WRITES = 30; the old one took 39-71). measure_feature only scans a frame: 0 actions in all
+# 68 calls. Targets once the per-module budget work lands: align <= 20, locate <= 12, refocus <= 29.
+TOOL_WRITES = {"refocus": 30, "run_stage/align": 30, "run_stage/locate": 20, "run_stage/measure": 35,
+               "autofocus": 15, "align_column": 15}
+# Worst-case wall seconds per heavy tool in the same traces (max seen, rounded up). The scored clock leaves out
+# engine waits, so it runs slower than wall time (um-mems-pitch scored 757 => t <= 139 s at 269 s wall): these are
+# upper bounds. refocus: 30 actions at the slowest rate seen (um-pic-cladding, 374 s for 71 actions = 5.3 s each).
+TOOL_SECONDS = {"refocus": 160, "run_stage/align": 70, "run_stage/locate": 75, "run_stage/measure": 110,
+                "autofocus": 35, "align_column": 50}
