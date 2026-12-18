@@ -16,7 +16,7 @@ never print `.env`). A scored run needs Brendan's explicit go-ahead every time.
 | Fake harness, before / after | `.claude/worktrees/live-fixes/runs/runs/{before,after}-{measure,all}/` |
 | Worker branches (already merged, can be deleted) | `fix/live-agent`, `fix/live-refocus`, `fix/live-feature`, `fix/live-mems`, `fix/live-replay` |
 
-Nothing is pushed and no PR is open yet. `CLAUDE.md` requires a PR with harness numbers before and after.
+The branch is pushed and a PR is open from it (see `gh pr list`).
 
 ## 2. What happened in the scored runs
 
@@ -60,13 +60,21 @@ Real frames (`scripts/replay_live.py --stage-frames`, 507 readings):
 Real frames, MEMS solver: server-accepted gap frame 1.542 -> 1.536 um (accepted value 1.5416); sandbox seed 1 gap
 25-43 nm -> 1.653 um (truth 1.675), width 25-41 nm -> 3.299 um (truth 3.319).
 
-Fake harness before (integration base, dev seeds 1-4 6-9, 128 cases): measure 14223 / 16000, pass rate 0.984;
-full pipeline 11001 / 16000. After: see `runs/runs/after-measure/summary.md` and `after-all/summary.md` in the
-worktree. If those directories are missing, the after-run did not finish: rerun it (section 6) before opening the PR.
-Expected from the workers' own runs: measure unchanged except MEMS width 875 -> 873 and gap 880 -> 869 (the
-retune adds 20-30 s on 5 of 16 seeds).
+Fake harness (dev seeds 1-4 6-9, 128 cases, scripted), before = integration base, after = this branch:
 
-Tests on the merged branch before the refocus merge: 352 passed, 4 skipped, lint clean.
+| | before | after |
+|---|---|---|
+| measure only, total / 16000 | 14223 | 14211 |
+| measure only, pass rate | 0.984 | 0.984 |
+| full pipeline, total / 16000 | 11001 | 10966 |
+| full pipeline, pass rate | 0.961 | 0.961 |
+
+Only three challenges move: MEMS gap 880 -> 869 (full pipeline 703 -> 682), MEMS width 875 -> 873 (695 -> 681),
+grating duty 953 -> 955 (729 -> 730). The MEMS drop is time: the retune adds 20-30 s on 5 of 16 seeds, because the
+fake draws edges as 3-7 px ramps and the two edge methods never agree there. The fake does not exercise the agent
+rules or `refocus`, so it says nothing about those.
+
+Tests on the merged branch: 375 passed, 4 skipped, 2 deselected; lint clean.
 
 ## 4. What is NOT fixed, and what is unverified
 
@@ -137,8 +145,7 @@ challenge and that key.
 
 ## 7. Next steps, in order
 
-1. Confirm the fake harness after-numbers and open the PR from `fix/live-run-failures` (it contains Varrun's
-   PR #17 commits; say so in the PR body).
+1. Get the PR from `fix/live-run-failures` reviewed (it contains Varrun's PR #17 commits).
 2. Sandbox run-through of all 16 on one key, scripted mode and agent mode, seeds 1-4 (not 5), raw frames on.
    Compare with the seed 1 truth (`git show origin/harness/real-truth:docs/HARNESS_TRUTH.md`): mems width
    3.319 um, gap 1.675 um, pillar 236.6 nm, duty 0.549, grating pitch 0.928 um.
