@@ -139,6 +139,33 @@ def pad_frame(img: np.ndarray, pixel: float) -> dict:
             "strips": counts, "pixel": pixel, "D_coarse_px": sq.side}
 
 
+def outer_ring(img: np.ndarray, sq: Square, margin: int = 14) -> dict:
+    """The pad's metal continues under the passivation as a fainter ring around the bright opening.
+
+    Along x, through the pad's middle rows: the opening's edges, then the next step outward on each side.
+    Sandbox seed 1 (2026-12-17, two frames): opening 58.7 um, ring 66.9 um on both, ring 44 / 46 px left / right.
+    """
+    a = opm.as_float(img)
+    h = sq.side * 0.3
+    sm = ndimage.gaussian_filter1d(np.median(a[int(sq.cy - h):int(sq.cy + h), :], axis=0), 3)
+    g = np.gradient(sm)
+    n, half, w = len(sm), sq.side / 2, int(0.25 * sq.side)
+    lz = np.arange(max(int(sq.cx - half - w), 3), int(sq.cx - half + w))
+    rz = np.arange(int(sq.cx + half - w), min(int(sq.cx + half + w), n - 3))
+    if len(lz) < 5 or len(rz) < 5:
+        return {"ok": False, "why": "pad not inside the frame"}
+    l1, r1 = int(lz[np.argmax(g[lz])]), int(rz[np.argmin(g[rz])])
+    lo, hi = np.arange(3, l1 - margin), np.arange(r1 + margin, n - 3)
+    if len(lo) < 10 or len(hi) < 10:
+        return {"ok": False, "why": "no room outside the opening"}
+    l2, r2 = int(lo[np.argmax(g[lo])]), int(hi[np.argmin(g[hi])])
+    noise = 1.4826 * float(np.median(np.abs(g - np.median(g)))) + 1e-9
+    left, right = l1 - l2, r2 - r1
+    ok = min(g[l2], -g[r2]) / noise >= 2.5 and abs(left - right) <= 0.3 * max(left, right)
+    return {"ok": bool(ok), "inner_px": r1 - l1, "outer_px": r2 - l2, "ring_px": (left, right),
+            "snr": (float(g[l2] / noise), float(-g[r2] / noise)), "why": "" if ok else "ring edges weak or lopsided"}
+
+
 def solve_pad(inst: Instrument) -> Result:
     m = _api()
     g = m.Gates()
@@ -154,10 +181,25 @@ def solve_pad(inst: Instrument) -> Result:
     box = (slice(int(sq.cy - sq.side / 2), int(sq.cy + sq.side / 2)), slice(int(sq.cx - sq.side / 2),
                                                                           int(sq.cx + sq.side / 2)))
     m._centre_on_box(inst, box, ro, "centre the pad and zoom", also={"mag": 0.127 / hfw, "dwell": 1.5e-6})
-    frames = []
+    frames, rings = [], []
     for name in ("frame A", "frame B"):
         im, r = m._frame(inst, name)
         frames.append(pad_frame(im, m._pixel(r)))
+        sq2 = find_square(im)
+        ring = outer_ring(im, sq2) if sq2 is not None else {"ok": False, "why": "no square"}
+        ring["pixel"] = m._pixel(r)
+        rings.append(ring)
+    ok_rings = [q for q in rings if q["ok"]]
+    if ok_rings:  # the brief: full side INCLUDING metal under the passivation, so the outer ring is the pad
+        outs = [q["outer_px"] * q["pixel"] for q in ok_rings]
+        inner = float(np.mean([q["inner_px"] * q["pixel"] for q in ok_rings]))
+        value = float(np.mean(outs))
+        agree = len(outs) == 2 and abs(outs[0] - outs[1]) / value <= 0.004
+        return Result({"value": value}, 0.6 if agree else 0.4,
+                      f"pad side at the OUTER edge of the metal ring under the passivation: {value * 1e6:.2f} um "
+                      f"(bright opening {inner * 1e6:.2f} um); {len(outs)} frame(s)"
+                      f"{' agree' if agree else ''}. Edge choice follows the brief, not checked against truth.",
+                      debug={"rings": rings, "frames": frames})
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({"value": D0}, 0.1, "strip fit failed: 200 um-view square size", debug={"frames": frames})
