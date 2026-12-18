@@ -1,7 +1,9 @@
 import numpy as np
 import pytest
 
-from microscopy.instrument import Instrument, TouchAlarmRisk
+from microscopy import config
+from microscopy.instrument import Instrument, RunBudgetSpent, TouchAlarmRisk
+from microscopy.instrument.fake import FakeTwinError
 
 
 class FakeSession:
@@ -106,3 +108,74 @@ def test_simulated_acquire_waits_out_a_longer_frame():
     s.calls.clear()
     inst.acquire()
     assert s.calls == [("wait", 0.55), ("wait", 1.0), ("image",)]
+
+
+def guarded(session) -> Instrument:
+    inst = Instrument(session, max_rps=1000)
+    inst.budget_guard = True
+    return inst
+
+
+def test_calls_counted_per_kind():
+    inst = Instrument(FakeSession(), max_rps=1000)
+    inst.acquire()
+    inst.set(focus=0.01)
+    inst.set(wd=5e-3)  # touch guard reads the readouts first
+    assert inst.ledger.calls == {"acquire": 1, "set": 2, "readouts": 1}
+    assert sum(inst.ledger.calls.values()) == inst.ledger.requests
+
+
+def test_action_guard_keeps_the_last_actions_for_submit():
+    inst = guarded(FakeSession())
+    cap = config.ACTION_BUDGET - config.ACTION_RESERVE
+    for _ in range(cap):
+        inst.set(focus=0.01)
+    assert inst.writes_left() == 0
+    with pytest.raises(RunBudgetSpent):
+        inst.set(focus=0.01)
+    inst.acquire()  # reads are still allowed
+    assert inst.submit(value=1.0) == {"correct": True}  # the submit is never refused
+    assert inst.ledger.writes == cap + 1
+
+
+def test_scored_run_budget_comes_from_the_challenge_entry():
+    s = FakeSession()
+    s.challenge = {"id": "um-x", "budget": {"time": 600.0, "dose": None, "actions": 20, "attempts": 1}}
+    inst = Instrument(s, max_rps=1000)
+    assert inst.budget_guard  # a scored run guards itself
+    assert inst.action_budget() == 20 and inst.writes_left() == 20 - config.ACTION_RESERVE
+    s.challenge = "um-x"  # Client.sessions() gives only the id
+    assert inst.action_budget() == config.ACTION_BUDGET
+
+
+def test_guard_off_for_sandbox_scripts():
+    inst = Instrument(FakeSession(), max_rps=1000)  # sandbox session: no challenge entry
+    assert not inst.budget_guard
+    inst.ledger.run = {"time_used": config.HARD_STOP_S + 100}
+    inst.ledger.writes = config.ACTION_BUDGET
+    inst.set(focus=0.01)
+    inst.acquire()
+
+
+class RefusingSession(FakeSession):
+    def set(self, **values):
+        raise FakeTwinError(422, "refused", "instrument_refused")
+
+
+def test_refused_writes_count_against_the_budget():
+    inst = guarded(RefusingSession())
+    with pytest.raises(FakeTwinError):
+        inst.set(focus=0.01)
+    assert inst.ledger.writes == 0 and inst.ledger.maybe_writes == 1
+    assert inst.writes_left() == config.ACTION_BUDGET - config.ACTION_RESERVE - 1
+
+
+def test_stop_time_refuses_everything_but_submit():
+    inst = guarded(FakeSession())
+    inst.ledger.run = {"time_used": config.HARD_STOP_S}
+    for call in (inst.acquire, inst.readouts, lambda: inst.set(focus=0.01)):
+        with pytest.raises(RunBudgetSpent):
+            call()
+    assert inst.ledger.requests == 0
+    inst.submit(value=1.0)
+    assert inst.ledger.writes == 1

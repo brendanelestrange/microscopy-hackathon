@@ -88,6 +88,11 @@ class TouchAlarmRisk(RuntimeError):
     """Raised instead of sending a change that could trip the touch alarm."""
 
 
+class RunBudgetSpent(RuntimeError):
+    """Raised instead of sending a request the run cannot afford: past the stop time, or a write that would leave no
+    action for the submit. Stages do not catch it, so the stage fails soft and `finalize` still submits."""
+
+
 @dataclass
 class Ledger:
     """Running totals the orchestrator and dashboard read."""
@@ -96,6 +101,8 @@ class Ledger:
     requests: int = 0
     writes: int = 0
     images: int = 0
+    calls: dict[str, int] = field(default_factory=dict)  # requests per call kind (acquire, set, wait, readouts, ...)
+    maybe_writes: int = 0  # writes that failed after reaching the server (e.g. 422 refused): it may count them
     dose_est_C: float = 0.0  # our estimate: probeCurrent * frameTime per acquire
     touch_alarms: int = 0
     retries: int = 0  # requests resent after a retryable error
@@ -108,10 +115,16 @@ class Ledger:
     def elapsed_s(self) -> float:
         return time.monotonic() - self.started
 
+    @property
+    def run_s(self) -> float:
+        """Time that counts for the score: the server's run clock if a reply reported it, else our own. Ours runs
+        ahead of the server's (it leaves out time spent waiting for its engine), so ours is the safe side."""
+        return float((self.run or {}).get("time_used", self.elapsed_s))
+
     def snapshot(self) -> dict:
         return {"requests": self.requests, "writes": self.writes, "images": self.images,
                 "touch_alarms": self.touch_alarms, "retries": self.retries,
-                "stalled_s": round(self.stalled_s, 3), "elapsed_s": round(self.elapsed_s, 3)}
+                "stalled_s": round(self.stalled_s, 3), "elapsed_s": round(self.elapsed_s, 3), "calls": dict(self.calls)}
 
     def log(self, kind: str, **data: Any) -> None:
         """Record an event. `module=`, `image=`, `confidence=`, `why=` are trace fields (see microscopy.trace)."""
@@ -135,6 +148,12 @@ class Instrument:
         self._last = 0.0
         self._alarm_was_on = False
         self._frame_time: float | None = None  # last frameTime the server reported; None = unknown
+        # Run budget guard (see _guard): on by itself in a scored run; orchestrator.run_stages turns it on for sandbox
+        # and offline runs too. Off for data-collection scripts, whose sandbox sessions run longer than one challenge.
+        self.budget_guard = isinstance(getattr(session, "challenge", None), dict)
+        # With the guard on, every request but submit is refused once ledger.run_s passes this (the orchestrator lowers
+        # it for the stages before the last one), so no stage can run the clock out before the submit.
+        self.stop_at_s = config.HARD_STOP_S
 
     def _trace(self, kind: str, data: dict) -> None:
         from microscopy import trace
@@ -146,10 +165,39 @@ class Instrument:
         trace.get().emit(module, kind, params=data, image=image, confidence=confidence, why=why,
                          ledger=self.ledger.snapshot(), dose_C=self.ledger.dose_est_C)
 
+    # ---- budget -----------------------------------------------------------
+    def action_budget(self) -> int:
+        """Actions (set/act/submit) the run allows: the scored run's challenge entry says so, else ACTION_BUDGET."""
+        ch = getattr(self.s, "challenge", None)
+        budget = (ch.get("budget") or {}).get("actions") if isinstance(ch, dict) else None
+        return int(budget) if isinstance(budget, (int, float)) and budget > 0 else config.ACTION_BUDGET
+
+    def writes_left(self) -> int:
+        """Non-submit writes still allowed: the last ACTION_RESERVE actions are kept for the submit."""
+        used = self.ledger.writes + self.ledger.maybe_writes
+        return max(self.action_budget() - config.ACTION_RESERVE - used, 0)
+
+    def _guard(self, name: str) -> None:
+        """Refuse a request the run cannot afford (RunBudgetSpent). submit is never refused."""
+        if name == "submit" or not self.budget_guard:
+            return
+        t = self.ledger.run_s
+        if t >= self.stop_at_s:
+            why = f"run clock {t:.0f} s reached the stop at {self.stop_at_s:.0f} s"
+        elif name in WRITE_CALLS and self.writes_left() <= 0:
+            why = (f"{self.ledger.writes + self.ledger.maybe_writes} of {self.action_budget()} actions used; "
+                   f"the last {config.ACTION_RESERVE} are kept for the submit")
+        else:
+            return
+        self.ledger.log("budget_guard", call=name, why=why)
+        raise RunBudgetSpent(f"{name} refused: {why}")
+
     # ---- plumbing ---------------------------------------------------------
     def _call(self, name: str, fn, *args, **kwargs):
         """Send one request. A busy server never ends the run: retryable errors are resent (no attempt
-        limit) until retry_until_s (SUBMIT_RETRY_UNTIL_S for submit); only then the error is raised."""
+        limit) until retry_until_s (SUBMIT_RETRY_UNTIL_S for submit); only then the error is raised.
+        A request the run's time or action budget cannot afford is not sent (RunBudgetSpent)."""
+        self._guard(name)
         until_s = config.SUBMIT_RETRY_UNTIL_S if name == "submit" else self.retry_until_s
         while True:
             wait = self.min_interval_s - (time.monotonic() - self._last)
@@ -157,10 +205,13 @@ class Instrument:
                 time.sleep(wait)
             t0 = self._last = time.monotonic()
             self.ledger.requests += 1
+            self.ledger.calls[name] = self.ledger.calls.get(name, 0) + 1
             try:
                 out = fn(*args, **kwargs)
             except Exception as e:  # semtwin.TwinError carries status, code, retry_after
                 status, code = getattr(e, "status", None), getattr(e, "code", None)
+                if name in WRITE_CALLS and status not in (429, 503) and not _transport_error(e)[1]:
+                    self.ledger.maybe_writes += 1  # reached the server, which may have counted it (live: 422 refused)
                 pause = retry_pause(name, e)
                 left_s = until_s - self.ledger.elapsed_s
                 if pause is not None and left_s > 0:

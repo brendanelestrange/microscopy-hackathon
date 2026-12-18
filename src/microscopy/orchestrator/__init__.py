@@ -41,8 +41,7 @@ ANSWER_KEYS = {"measure": {"value"}, "locate": {"x", "y"}, "align": set()}
 
 def elapsed_s(inst: Instrument) -> float:
     """Time that counts for the score: server run clock if we have it, else our own."""
-    run = inst.ledger.run or {}
-    return float(run.get("time_used", inst.ledger.elapsed_s))
+    return inst.ledger.run_s
 
 
 def valid_answer(kind: str, answer: dict[str, Any]) -> bool:
@@ -54,20 +53,26 @@ def valid_answer(kind: str, answer: dict[str, Any]) -> bool:
 def run_stages(inst: Instrument, briefing: Briefing, stages: tuple[str, ...] | None = None) -> dict[str, Result]:
     """Run the pipeline. A stage that raises is logged and replaced by a 0-confidence Result.
 
-    Earlier stages stop FINAL_STAGE_RESERVE_S before the deadline so the last stage (the answer) still runs.
+    Earlier stages stop FINAL_STAGE_RESERVE_S before the deadline so the last stage (the answer) still runs; the last
+    stage stops at HARD_STOP_S. "Stop" means the instrument refuses the stage's next request (RunBudgetSpent), so a
+    stage that is still running at its cutoff ends there, not only a stage that has not started.
     """
     stages = stages or PIPELINES[briefing.kind]
     out: dict[str, Result] = {}
+    inst.budget_guard = True  # a sandbox or offline run keeps to the scored run's limits too
     for i, name in enumerate(stages):
-        cutoff = config.SUBMIT_DEADLINE_S - (0.0 if i == len(stages) - 1 else config.FINAL_STAGE_RESERVE_S)
+        cutoff = config.HARD_STOP_S if i == len(stages) - 1 else config.SUBMIT_DEADLINE_S - config.FINAL_STAGE_RESERVE_S
         if elapsed_s(inst) > cutoff:
             inst.ledger.log("deadline", module="orchestrator", skipped=name)
             continue  # skip to the final stage: it may still have time
         t0 = time.monotonic()
+        inst.stop_at_s = cutoff
         try:
             res = STAGE_MODULES[name].solve(inst, briefing)
         except Exception as e:  # noqa: BLE001 - a broken stage must not lose the run
             res = Result(answer={}, confidence=0.0, why=f"{name} raised {type(e).__name__}: {e}")
+        finally:
+            inst.stop_at_s = config.HARD_STOP_S
         res.debug.setdefault("stage_s", round(time.monotonic() - t0, 3))
         out[name] = res
         inst.ledger.log("stage", module=name, answer=res.answer, confidence=res.confidence, why=res.why)

@@ -17,11 +17,18 @@ from microscopy.instrument.panel import parse_panel
 NAN = float("nan")
 
 
+def est_live_s(calls: dict[str, int]) -> float:
+    """Live wall time for these request counts per call kind (config.LIVE_S_PER_CALL; an unknown kind costs a read)."""
+    lat = config.LIVE_S_PER_CALL
+    return float(sum(lat.get(kind, lat["readouts"]) * n for kind, n in calls.items()))
+
+
 def cost(inst: Instrument, live: bool) -> dict:
     led = inst.ledger
-    est = led.elapsed_s if live else led.requests * config.LIVE_S_PER_REQUEST
+    est = led.elapsed_s if live else est_live_s(led.calls)
     return {"wall_s": round(led.elapsed_s, 3), "est_live_s": round(est, 2), "requests": led.requests,
-            "writes": led.writes, "images": led.images, "dose_C": led.dose_est_C, "touch_alarms": led.touch_alarms}
+            "writes": led.writes, "images": led.images, "calls": dict(led.calls), "dose_C": led.dose_est_C,
+            "touch_alarms": led.touch_alarms}
 
 
 def align_metrics(inst: Instrument, errors: dict) -> dict:

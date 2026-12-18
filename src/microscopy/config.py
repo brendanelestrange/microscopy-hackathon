@@ -17,12 +17,26 @@ CHALLENGES_JSON = ROOT / "docs" / "challenges.json"
 # answer scores 0, exactly like not answering. So confidence never vetoes a
 # submission. It decides WHEN to stop refining: once confidence >= this, submit.
 SUBMIT_CONFIDENCE = 0.9
-# Wall-clock seconds after `start` by which we submit our best answer no matter what.
-# Challenge budget is 600 s; leave margin for the submit round-trip and approval.
+# Soft deadline, wall-clock seconds after `start` (HARD_STOP_S below is the hard one).
+# Challenge budget is 600 s; leave margin for the submit round-trip and approval. The agent stops asking Claude and
+# align/locate stop relative to this; the final scripted stage may run on to HARD_STOP_S.
 SUBMIT_DEADLINE_S = 540.0
 # Align/locate stop this long before SUBMIT_DEADLINE_S, so the final (measure) stage still gets to run:
-# a real measurement late beats a skipped one. The final stage itself starts any time before the deadline.
+# a real measurement late beats a skipped one. Together with HARD_STOP_S the final stage gets at least 80 s, more than
+# the p90 of a live measure stage (53 s; median 16 s, max 105 s; 34 run_stage('measure') calls, 2026-12-17 traces).
 FINAL_STAGE_RESERVE_S = 30.0
+# The instrument refuses every request but submit once the run clock passes this (stages before the last one stop at
+# SUBMIT_DEADLINE_S - FINAL_STAGE_RESERVE_S): the stage fails soft and finalize submits. Our clock is an upper bound
+# on the server's: the server leaves out the time it waits for its engine (docs/challenges.json scoring notes; live
+# um-mems-pitch scored 757.1 at 269 s on our clock, so <= 139 s on the server's). So stopping at 590 s on ours keeps the
+# submit inside the 600 s budget. Margin 10 s > one call in flight (p99 5.8 s, n=3905 live calls) + submit (0.6 s).
+HARD_STOP_S = 590.0
+# Actions (set/act/submit) per run. A scored run's challenge entry carries its own budget, which wins.
+ACTION_BUDGET = 180
+# Non-submit writes are refused once this many actions are left. Live um-pic-grating-pitch and um-lens-period: 180
+# writes went through, the 181st got 409 budget_spent and the session was gone (submit: 404). 1 is for the submit,
+# 1 spare in case the run ends at the budget itself. Writes the server refused (422) count as used too.
+ACTION_RESERVE = 2
 # Seconds a human gets to answer the y/N submit prompt before we keep waiting
 # (time keeps counting: approvals cost score).
 APPROVAL_TIMEOUT_S = 60.0
@@ -80,13 +94,20 @@ FOCUS_FOV_M = 120e-6  # view width for focusing on the target: shows a whole pad
 # The harness skips them unless you pass --include-holdout (final evaluation only).
 HOLDOUT_MODULUS = 5
 DEFAULT_DEV_SEEDS = (1, 2, 3, 4, 6, 7, 8, 9)
-# Offline runs have no real latency: estimate live wall time as requests x this. Measure it with
-# `harness --source live` and update.
-# Measured 2026-12-15 (asic seed 1, healthy part of the run): 30 requests in 44.0 s = 1.47 s/request.
-# set ~0.7 s median, acquire ~2.15 s median (wait(frameTime) + ~350 kB PNG). Server was loaded (503 busy
-# soon after), so this may be pessimistic. Not counted here: session creation (~45 s, before `start`)
-# and 503-busy stalls (the server excludes engine-page waits from scored time).
-LIVE_S_PER_REQUEST = 1.5
+# Offline runs have no real latency: the harness estimates live wall time as the sum over requests of these seconds
+# per call kind. Fitted on the live traces of 2026-12-17 (runs/live-traces/live-2026-12-17, 39 runs, scored and
+# sandbox): least squares of the time between two logged calls (set/act/acquire/submit) on the calls in between,
+# 4784 intervals, LLM turns and 19 stalls > 15 s left out. So the numbers include the client's compute between calls.
+#   set 0.65 s (n=2825), act 0.46 s (n=22), submit 0.64 s (n=13).
+#   acquire 2.15 s (n=1924) through semtwin's Session.acquire (readouts + wait + image). Instrument.acquire skips that
+#     readouts: 0.34 s less (live A/B, asic seed 1, n=20 interleaved, 1.69 -> 1.35 s median), so 1.81 s. Frame time
+#     barely matters: median 1.94 s at dwell 0.6 us up to 2.10 s at 1.5 us (1024x768, n=283 and 944).
+#   wait 0.57 s: the calls between logged calls (n=1343), about 85 % of them the column stage's settle waits.
+#   readouts / state / controls / schema 0.34 s: what dropping one readouts saved in the A/B above.
+# Check on the 22 scripted live runs: predicted 2289 s in total, measured 2196 s (old 1.5 s x requests: 3585 s).
+# Our clock runs ahead of the server's (it leaves out its engine waits), so this overestimates the scored time.
+LIVE_S_PER_CALL = {"acquire": 1.81, "set": 0.65, "act": 0.46, "submit": 0.64, "wait": 0.57,
+                   "readouts": 0.34, "state": 0.34, "controls": 0.34, "schema": 0.34}
 
 # ---- Claude agent (orchestrator/agent.py) --------------------------------
 LLM_MODEL = "claude-opus-5-5"
