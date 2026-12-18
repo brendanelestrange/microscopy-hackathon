@@ -29,6 +29,7 @@ from microscopy.measure import edges, opm, sharpen
 from microscopy.types import Result
 
 START_TILT = 0.502395556013  # rad, the start state's tilt (docs/COMPETITION.md: "tilt ~0.5 rad")
+STREAK_BOX = (8, 3)  # px (along, across the streaks): 8 rows cut pixel noise ~2.8x; streaks are longer than the wall band
 
 
 def _api():
@@ -208,17 +209,76 @@ def _fit_gap(s: np.ndarray, v: np.ndarray, e1: float, e2: float) -> tuple[float,
     return float(a), float(sig), bool(r.success and L1 > B and b > a)
 
 
+def texture_sidewall_frame(img: np.ndarray, pixel: float) -> dict:
+    """Sidewall band by its texture, for real frames where sidewall_frame finds no band.
+
+    Sandbox seed 1 at the start tilt (2026-12-17): under each finger top lies a dark band with vertical streaks (the
+    etched sidewall, row-to-row std ~22 of 255) and then a smooth dark strip (the trench floor, std ~8). The band runs
+    from the top's edge (half level) to where the streaks stop (half way between the two std levels). Narrow gaps
+    show no floor and are skipped. Not checked against a truth. Works on the 16-bit sandbox frames too (106.4 px).
+    """
+    best: dict = {"ok": False, "why": "no streaky band with a smooth floor beside it"}
+    for a in (opm.as_float(img), opm.as_float(img).T):
+        p = ndimage.gaussian_filter1d(np.median(a, axis=1), 1.0)
+        # Streaks run down the wall, so average along them before taking the row std: on the scored-run frames
+        # (2026-12-17, frames 21-22) pixel noise alone gave a flat std (75-90 % of its peak on tops, wall and all);
+        # after averaging the wall reads 85-99 % and the tops 57 %, and the sandbox floor 15 % against the wall's 80-95 %.
+        sd = ndimage.gaussian_filter1d(ndimage.uniform_filter(a, STREAK_BOX).std(axis=1), 1.5)
+        mid = (np.percentile(p, 80) + np.percentile(p, 10)) / 2
+        dark = p < mid
+        top_sd = float(np.median(sd[~dark])) if (~dark).any() else 0.0  # the smooth finger tops: noise only
+        lab, n = ndimage.label(dark)
+        bands = []
+        for i in range(1, n + 1):
+            idx = np.flatnonzero(lab == i)
+            y0, y1 = int(idx[0]), int(idx[-1])
+            if y0 < 2 or y1 > len(p) - 3 or y1 - y0 < 30:
+                continue
+            k = max((y1 - y0) // 4, 4)
+            head, tail = float(np.median(sd[y0 + 2:y0 + k])), float(np.median(sd[y1 - k:y1 - 2]))
+            flip = tail > head  # streaks at the far end: the sidewall faces the other way
+            seg_p, seg_s = (p[y0 - 1:y1 + 2], sd[y0 - 1:y1 + 2]) if not flip else (p[y0 - 1:y1 + 2][::-1],
+                                                                                 sd[y0 - 1:y1 + 2][::-1])
+            hi_s, lo_s = max(head, tail), min(head, tail)
+            if hi_s < 1.6 * lo_s:
+                if lo_s > 1.3 * top_sd and len(best.get("bands", [])) == 0:
+                    # Streaks from one top to the next (scored run: 128 px, no smooth strip): the wall hides the floor,
+                    # the band is the gap's projection g cos t and only bounds the height from below. 1.3: the scored
+                    # run's wall / top std ratio was 1.5-1.7, a plain dark gap would read about 1.
+                    best = {"ok": False, "why": "streaks fill the gap: no floor strip a quarter of the gap long, band / sin t "
+                                                "is only a lower bound (needs a lower tilt)", "hidden_px": float(y1 - y0), "pixel": pixel}
+                continue
+            e0 = 1 - (mid - seg_p[1]) / (seg_p[0] - seg_p[1]) if seg_p[0] > mid > seg_p[1] else 1.0  # top's edge
+            thr = (hi_s + lo_s) / 2
+            below = np.flatnonzero(seg_s[k:] < thr)
+            if below.size == 0:
+                continue
+            j = k + int(below[0])
+            e1 = j - 1 + (seg_s[j - 1] - thr) / (seg_s[j - 1] - seg_s[j]) if seg_s[j - 1] > thr > seg_s[j] else float(j)
+            floor = len(seg_p) - 1 - e1
+            if e1 - e0 >= 15 and floor >= 4:
+                bands.append({"width": float(e1 - e0), "floor": float(floor), "at": y0})
+        if len(bands) > len(best.get("bands", [])):
+            w = np.array([b["width"] for b in bands])
+            best = {"ok": True, "bands": bands, "n_bands": len(bands), "band_px": float(np.median(w)),
+                    "spread": float(np.std(w) / np.median(w)), "pixel": pixel, "method": "texture"}
+    return best
+
+
 def solve_tilt_height(inst: Instrument) -> Result:
     m = _api()
     g = m.Gates()
     tol = 0.03
     hfw = m.FOV_M["um-tilt-height"]
-    m._set(inst, "sidewall view", tilt=START_TILT, mag=0.127 / hfw, res=m.RES, dwell=1.5e-6)
+    # srot back to 0: in the scored run the agent left srot = -1.51 rad, and every later solver frame had the fingers
+    # 3-4 degrees off the image axes, where a row profile smears the band ends.
+    m._set(inst, "sidewall view", tilt=START_TILT, srot=0.0, mag=0.127 / hfw, res=m.RES, dwell=1.5e-6)
     t = float(m._control(inst, "tilt"))  # as the set reported it (clamped to the range), else read
     frames = []
     for name in ("frame A", "frame B"):
         img, ro = m._frame(inst, name)
-        frames.append(sidewall_frame(img, m._pixel(ro)))
+        f = sidewall_frame(img, m._pixel(ro))
+        frames.append(f if f.get("ok") else texture_sidewall_frame(img, m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good or abs(math.sin(t)) < 0.1:
         return Result({}, 0.0, f"no sidewall band ({frames[0].get('why')}), tilt {t:.3f}", debug={"frames": frames})
@@ -233,6 +293,7 @@ def solve_tilt_height(inst: Instrument) -> Result:
     g.check("G7 bands agree", f0["n_bands"] < 2 or f0["spread"] <= tol / 2)
     g.check("G9 plausible", 1e-6 <= value <= 60e-6)
     g.check("single tilt", False)  # no tilt series: h = band / sin t assumes a vertical sidewall
+    g.check("band by its edges", f0.get("method") != "texture")  # texture band: untested against a truth
     trace.emit("measure", "tilt-height", params={"tilt": t, "bands": f0["n_bands"]})
     why = (f"sidewall band {f0['band_px']:.1f} px at tilt {t:.4f} rad on {f0['n_bands']} edge(s), h = band / sin t; "
            f"gates failed: {g.failed()}")
