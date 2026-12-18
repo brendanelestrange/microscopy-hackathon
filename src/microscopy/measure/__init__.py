@@ -408,6 +408,14 @@ def _solve_mems_pitch_fingers(inst: Instrument, first: dict, hfw: float) -> Resu
     return Result({"value": value}, g.confidence, why, debug={"frames": frames, "gates": g.passed, "method": "fingers"})
 
 
+def _edge_pitch_frame(img: np.ndarray, pixel: float) -> dict:
+    """_mems_pitch_frame, with its ValueError (an empty sheared profile, seen on real sandbox frames) as not ok."""
+    try:
+        return _mems_pitch_frame(img, pixel)
+    except ValueError as e:
+        return {"ok": False, "why": f"edge fit raised {e}"}
+
+
 def solve_mems_pitch(inst: Instrument) -> Result:
     g = Gates()
     hfw = FOV_M["um-mems-pitch"]
@@ -417,19 +425,13 @@ def solve_mems_pitch(inst: Instrument) -> Result:
     if box is not None and _centre_on_box(inst, box, ro, "centre the comb"):
         img, ro = _frame(inst, "centred comb frame")
     img, ro = _upright(inst, img, ro, 6, 400)
-    try:
-        m = _mems_pitch_frame(img, _pixel(ro))
-    except ValueError as e:  # raised on real frames whose sheared profile came out empty (sandbox seed 1)
-        m = {"ok": False, "why": f"edge fit raised {e}"}
+    # The finger reading first: it checks itself (closure) and was right on real frames where the edge fit below, the
+    # strategy's method, locked onto other periodic texture. On the fake both pass every dev seed (finger reading
+    # within 0.11 %, edge fit within 0.05 %); the edge fit stays as the fallback.
     fingers = _finger_pitch_frame(img, _pixel(ro))
-    trace.emit("measure", "mems_pitch_first", params={
-        "edge_fit_um": m["P_px"] * _pixel(ro) * 1e6 if m.get("ok") else None,
-        "fingers_um": fingers["P_px"] * _pixel(ro) * 1e6 if fingers.get("ok") else None})
-    # The edge fit (below) is the strategy's method and is right on the fake. On real frames it locks onto other
-    # periodic texture; the finger reading checks itself (closure). When the two disagree, or the edge fit has no
-    # answer, the finger reading is the answer.
-    if fingers.get("ok") and not (m.get("ok") and abs(m["P_px"] / fingers["P_px"] - 1) <= 0.02):
+    if fingers.get("ok"):
         return _solve_mems_pitch_fingers(inst, fingers, hfw)
+    m = _edge_pitch_frame(img, _pixel(ro))
     if m.get("ok"):
         # hfw: >= 8 periods, narrowest interval >= 8 px (strategy G4); else keep 200 um
         P_m = m["P_px"] * _pixel(ro)
@@ -440,10 +442,10 @@ def solve_mems_pitch(inst: Instrument) -> Result:
             hfw = want
             _set(inst, "measurement view", mag=0.127 / hfw)
             img, ro = _frame(inst, "frame A")
-            m = _mems_pitch_frame(img, _pixel(ro))
+            m = _edge_pitch_frame(img, _pixel(ro))
     frames = [m]
     img_b, ro_b = _frame(inst, "frame B")
-    frames.append(_mems_pitch_frame(img_b, _pixel(ro_b)))
+    frames.append(_edge_pitch_frame(img_b, _pixel(ro_b)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, "no comb edges found", debug={"frames": frames})
