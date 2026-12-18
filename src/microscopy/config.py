@@ -43,6 +43,7 @@ APPROVAL_TIMEOUT_S = 60.0
 
 # ---- instrument ----------------------------------------------------------
 MAX_RPS = 15.0  # server allows 20/s per key; stay under it
+RATE_BURST = 20  # requests we may send back to back before MAX_RPS applies (server allows bursts of 40)
 WD_MARGIN_M = 2e-4  # keep stage wd this far above wdMin (touch alarm = -50)
 IMAGE_SHAPE = (768, 1024)  # /image is always this shape, even at reduced scan res
 # Retries: 429 / 503 (busy, capacity) mean the server did not process the request, so the wrapper resends
@@ -108,6 +109,15 @@ DEFAULT_DEV_SEEDS = (1, 2, 3, 4, 6, 7, 8, 9)
 # Our clock runs ahead of the server's (it leaves out its engine waits), so this overestimates the scored time.
 LIVE_S_PER_CALL = {"acquire": 1.81, "set": 0.65, "act": 0.46, "submit": 0.64, "wait": 0.57,
                    "readouts": 0.34, "state": 0.34, "controls": 0.34, "schema": 0.34}
+# What the score counts: wall time since the start MINUS the time the server waited for its engine (scoring notes in
+# docs/challenges.json; organisers' guide). So engine waits (rendering a frame, applying a setting) are free; our side
+# counts: client CPU between requests (measured offline as ledger.client_s) and the non-engine part of each request
+# (network round trip, image download, server overhead). The live traces hold only the wall time per call, so they
+# cannot split a request into engine wait and the rest: SCORED_S_PER_REQUEST is NOT measured. Bounds: live
+# um-mems-pitch scored 757.1, so its counted time was <= 139 s of 269 s wall, with 246 requests and 10 s of LLM calls:
+# <= 0.52 s per request. 0.15 s is one long-distance HTTPS round trip plus a little server time: an assumption until a
+# trace with the server's run.time_used (now in every ledger snapshot) calibrates it.
+SCORED_S_PER_REQUEST = 0.15
 
 # ---- Claude agent (orchestrator/agent.py) --------------------------------
 LLM_MODEL = "claude-opus-5-5"

@@ -179,3 +179,45 @@ def test_stop_time_refuses_everything_but_submit():
     assert inst.ledger.requests == 0
     inst.submit(value=1.0)
     assert inst.ledger.writes == 1
+
+
+def test_rate_limiter_sleeps_only_after_a_burst(monkeypatch):
+    from microscopy.instrument import client as client_mod
+
+    slept = []
+    monkeypatch.setattr(client_mod.time, "sleep", slept.append)
+    inst = Instrument(FakeSession(), max_rps=15.0)
+    for _ in range(config.RATE_BURST):
+        inst.readouts()
+    assert slept == []  # the old fixed gap slept ~67 ms before each of these
+    inst.readouts()
+    assert len(slept) == 1 and 0 < slept[0] <= 1 / 15 + 1e-6
+    assert inst.ledger.limiter_s == pytest.approx(slept[0])
+
+
+def test_ledger_splits_time_inside_and_between_requests():
+    import time as _time
+
+    class Slow(FakeSession):
+        def readouts(self):
+            _time.sleep(0.05)
+            return dict(self.ro)
+
+    inst = Instrument(Slow(), max_rps=1000)
+    inst.readouts()
+    _time.sleep(0.03)  # our own work between requests
+    led = inst.ledger
+    assert led.calls_s["readouts"] == pytest.approx(led.call_s) and led.call_s >= 0.05
+    assert led.client_s >= 0.03 and led.client_s + led.call_s == pytest.approx(led.elapsed_s, abs=0.01)
+    snap = led.snapshot()
+    assert {"call_s", "client_s", "limiter_s", "calls_s", "time_used", "wall_used"} <= set(snap)
+
+
+def test_scored_run_clock_from_the_wait_reply_reaches_the_snapshot():
+    s = SimClockSession()
+    run = {"time_used": 12.5, "wall_used": 30.0}
+    s.wait = lambda seconds: {"ok": True, "readouts": dict(s.ro), "run": run}
+    inst = Instrument(s, max_rps=1000)
+    inst.acquire()
+    snap = inst.ledger.snapshot()
+    assert inst.ledger.run_s == 12.5 and snap["time_used"] == 12.5 and snap["wall_used"] == 30.0

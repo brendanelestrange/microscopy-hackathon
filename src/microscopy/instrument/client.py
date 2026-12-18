@@ -19,6 +19,7 @@ from microscopy import config
 DEFAULT_URL = "https://virtual-sem-hackathon.bracara-photonics.com"
 WRITE_CALLS = {"set", "act", "submit"}  # count against the run's action budget; wait does not
 NOT_IDEMPOTENT = {"act"}  # resent only if the request surely never reached the server
+HTTP_REQUESTS = {"acquire": 3}  # HTTP requests per call, for the rate limiter (acquire: readouts? + wait + image)
 FRAME_MARGIN_S = 0.05  # extra instrument time after a frame, as semtwin's Session.acquire
 # Controls that cannot change the frame time (scan time = pixels x dwell). Setting any other key forgets the cached
 # frame time; acquire also checks the frame time the wait reports, so a wrong entry here costs one extra wait, not a frame.
@@ -107,6 +108,12 @@ class Ledger:
     touch_alarms: int = 0
     retries: int = 0  # requests resent after a retryable error
     stalled_s: float = 0.0  # wall time lost to failed requests + retry pauses
+    # Where the time goes. The server counts wall time minus its engine waits, so what counts is mostly OUR side:
+    # client_s (our code between requests), limiter_s and the non-engine part of call_s (network, server overhead).
+    call_s: float = 0.0  # inside requests (the session's HTTP calls; offline: the fake's rendering)
+    calls_s: dict[str, float] = field(default_factory=dict)  # call_s per call kind
+    limiter_s: float = 0.0  # our rate limiter's sleeps
+    retry_pause_s: float = 0.0  # sleeps before resending a failed request
     events: list[dict] = field(default_factory=list)
     run: dict | None = None  # latest server-side run budget (scored runs only)
     sink: Any = field(default=None, repr=False)  # callable(kind, data): Instrument routes it to microscopy.trace
@@ -121,10 +128,19 @@ class Ledger:
         ahead of the server's (it leaves out time spent waiting for its engine), so ours is the safe side."""
         return float((self.run or {}).get("time_used", self.elapsed_s))
 
+    @property
+    def client_s(self) -> float:
+        """Wall time outside requests and our own sleeps: our code (solvers, tracing, LLM calls) between requests."""
+        return max(self.elapsed_s - self.call_s - self.limiter_s - self.retry_pause_s, 0.0)
+
     def snapshot(self) -> dict:
+        run = self.run or {}
         return {"requests": self.requests, "writes": self.writes, "images": self.images,
                 "touch_alarms": self.touch_alarms, "retries": self.retries,
-                "stalled_s": round(self.stalled_s, 3), "elapsed_s": round(self.elapsed_s, 3), "calls": dict(self.calls)}
+                "stalled_s": round(self.stalled_s, 3), "elapsed_s": round(self.elapsed_s, 3), "calls": dict(self.calls),
+                "call_s": round(self.call_s, 3), "client_s": round(self.client_s, 3), "limiter_s": round(self.limiter_s, 3),
+                "calls_s": {k: round(v, 3) for k, v in self.calls_s.items()},
+                "time_used": run.get("time_used"), "wall_used": run.get("wall_used")}
 
     def log(self, kind: str, **data: Any) -> None:
         """Record an event. `module=`, `image=`, `confidence=`, `why=` are trace fields (see microscopy.trace)."""
@@ -137,7 +153,12 @@ class Ledger:
 class Instrument:
     def __init__(self, session: RawSession, max_rps: float = 15.0, wd_margin_m: float = 2e-4) -> None:
         self.s = session
-        self.min_interval_s = 1.0 / max_rps  # server allows 20/s; stay under it
+        # Token bucket: the server allows 20 requests/s with bursts of 40. We refill at max_rps and hold up to
+        # RATE_BURST tokens, so a request only waits once a burst is used up (the old fixed 1/max_rps gap per request
+        # could wait even when the server would have taken it).
+        self.max_rps = max_rps
+        self._tokens = float(config.RATE_BURST)
+        self._refilled = time.monotonic()
         self.wd_margin_m = wd_margin_m  # keep wd at least this far above wdMin
         self.ledger = Ledger()
         self.ledger.sink = self._trace
@@ -145,7 +166,6 @@ class Instrument:
         self.retry_until_s = config.RETRY_UNTIL_S
         # Actions refused locally (the harness blocks the sandbox autos while a solver runs, to mimic a scored run).
         self.blocked_actions: set[str] = set()
-        self._last = 0.0
         self._alarm_was_on = False
         self._frame_time: float | None = None  # last frameTime the server reported; None = unknown
         # Run budget guard (see _guard): on by itself in a scored run; orchestrator.run_stages turns it on for sandbox
@@ -200,15 +220,14 @@ class Instrument:
         self._guard(name)
         until_s = config.SUBMIT_RETRY_UNTIL_S if name == "submit" else self.retry_until_s
         while True:
-            wait = self.min_interval_s - (time.monotonic() - self._last)
-            if wait > 0:
-                time.sleep(wait)
-            t0 = self._last = time.monotonic()
+            self._take(HTTP_REQUESTS.get(name, 1))
+            t0 = time.monotonic()
             self.ledger.requests += 1
             self.ledger.calls[name] = self.ledger.calls.get(name, 0) + 1
             try:
                 out = fn(*args, **kwargs)
             except Exception as e:  # semtwin.TwinError carries status, code, retry_after
+                self._timed(name, t0)
                 status, code = getattr(e, "status", None), getattr(e, "code", None)
                 if name in WRITE_CALLS and status not in (429, 503) and not _transport_error(e)[1]:
                     self.ledger.maybe_writes += 1  # reached the server, which may have counted it (live: 422 refused)
@@ -221,16 +240,34 @@ class Instrument:
                         self.ledger.log("retry", call=name, status=status, code=code or type(e).__name__,
                                         pause_s=round(pause, 2), call_s=round(time.monotonic() - t0, 2))
                     time.sleep(pause)
+                    self.ledger.retry_pause_s += pause
                     self.ledger.stalled_s += time.monotonic() - t0
                     continue
                 self.ledger.log("error", call=name, status=status, code=code or type(e).__name__,
                                 gave_up=pause is not None)
                 raise
+            self._timed(name, t0)
             if name in WRITE_CALLS:
                 self.ledger.writes += 1
             if isinstance(out, dict):
                 self._absorb(out)
             return out
+
+    def _take(self, n: int) -> None:
+        """Rate limiter: spend n tokens, sleeping only if the bucket is empty."""
+        now = time.monotonic()
+        self._tokens = min(float(config.RATE_BURST), self._tokens + (now - self._refilled) * self.max_rps)
+        self._refilled = now
+        self._tokens -= n
+        if self._tokens < 0:
+            pause = -self._tokens / self.max_rps
+            time.sleep(pause)
+            self.ledger.limiter_s += pause
+
+    def _timed(self, name: str, t0: float) -> None:
+        dt = time.monotonic() - t0
+        self.ledger.call_s += dt
+        self.ledger.calls_s[name] = self.ledger.calls_s.get(name, 0.0) + dt
 
     def _absorb(self, payload: dict) -> None:
         """Pick run budget + touch alarm out of any reply that carries them."""
@@ -268,10 +305,14 @@ class Instrument:
         """
         ft = self._frame_time if self._frame_time is not None else float(self.s.readouts()["frameTime"])
         waited = min(ft + FRAME_MARGIN_S, 60.0)
-        ro = self.s.wait(waited)["readouts"]
+        reply = self.s.wait(waited)
+        self._absorb(reply)  # the whole reply: a scored run's `run` (time_used, wall_used) sits next to the readouts
+        ro = reply["readouts"]
         need = min(float(ro.get("frameTime", ft)) + FRAME_MARGIN_S, 60.0)
         if need > waited + 1e-9:
-            ro = self.s.wait(need - waited)["readouts"]
+            reply = self.s.wait(need - waited)
+            self._absorb(reply)
+            ro = reply["readouts"]
         return self.s.image(), ro
 
     def acquire(self) -> tuple[np.ndarray, dict]:
