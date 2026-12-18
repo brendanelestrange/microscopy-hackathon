@@ -8,7 +8,13 @@ sweeps focus, then stigY, and returns focus 11.181 mm / stigY +0.086 in 27 actio
 then agree (667.551 / 667.549 nm) and are accepted; the truth is 667.62 nm (0.01 % error, tolerance 1 %).
 
 All tool calls and numbers are real outputs of `orchestrator.agent.Tools` on `FakeInstrument`; nothing was
-submitted. Claude's one-line reason on slide 3 is illustrative (no recorded Claude transcript of this decision).
+submitted. The language model was not in the loop: slide 3 shows the tool result Claude reads and the refocus tool's
+own description, not a Claude reply.
+
+Style follows `src/microscopy/dashboard/DESIGN.md` (built from the anti-slop, impeccable and taste-skill rules):
+neutral light theme, one accent `#2f6fc0`, one type family (Calibri; Courier New only for literal tool output), no
+stat tiles, eyebrows, numbered sections or cards around groups, no invented text, and motion only where it tells the
+story (slides 2 to 5 build step by step; slides 1 and 6 and the transitions are static).
 
 Rebuild (OUT is any scratch folder):
 

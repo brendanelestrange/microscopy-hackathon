@@ -14,50 +14,39 @@ from pathlib import Path
 FADE_MS = 500
 
 STEPS: dict[int, list[tuple[int, list[str]]]] = {
-    1: [(300, ["title-before"]), (1800, ["title-after"]), (2400, ["title-caption"])],
+    # Slides 1 and 6 have no motion (DESIGN.md: no decorative motion); these builds carry the story.
     2: [
-        (300, ["loop-card-0", "loop-icon-0", "loop-title-0", "loop-desc-0"]),
-        (1000, ["loop-arrow-0"]),
-        (1300, ["loop-card-1", "loop-icon-1", "loop-title-1", "loop-desc-1"]),
-        (2000, ["loop-arrow-1"]),
-        (2300, ["loop-card-2", "loop-icon-2", "loop-title-2", "loop-desc-2"]),
-        (3000, ["loop-arrow-2"]),
-        (3300, ["loop-card-3", "loop-icon-3", "loop-title-3", "loop-desc-3"]),
-        (4000, ["loop-ret-1", "loop-ret-2", "loop-ret-3", "loop-ret-label"]),
-        (5000, ["rule-icon-0", "rule-text-0"]),
-        (5500, ["rule-icon-1", "rule-text-1"]),
-        (6000, ["rule-icon-2", "rule-text-2"]),
+        (300, ["l-node-0"]),
+        (900, ["l-arrow-0", "l-node-1"]),
+        (1500, ["l-arrow-1", "l-node-2"]),
+        (2100, ["l-arrow-2", "l-node-3"]),
+        (2700, ["l-ret-1", "l-ret-2", "l-ret-3", "l-ret-label"]),
+        (3700, ["l-rules-h", "l-rule-0", "l-rule-1", "l-rule-2"]),
     ],
     3: [
-        (300, ["d-frame", "d-frame-cap", "d-frame-cap2"]),
-        (1100, ["d-console", "d-call"]),
+        (300, ["d-frame", "d-frame-cap"]),
+        (1100, ["d-code", "d-call"]),
         (1900, ["d-result"]),
-        (3000, ["d-ask"]),
-        (3400, [f"d-opt-{i}" for i in range(4)] + [f"d-opt-t-{i}" for i in range(4)]),
-        (4700, ["d-dim-0", "d-why-0"]),
-        (5400, ["d-dim-1", "d-why-1"]),
-        (6100, ["d-dim-3", "d-why-3"]),
+        (3000, ["d-ask"] + [f"d-opt-{i}" for i in range(4)] + [f"d-opt-t-{i}" for i in range(4)]),
+        (4500, ["d-no-0", "d-no-t-0"]),
+        (5300, ["d-no-1", "d-no-t-1"]),
+        (6100, ["d-no-2", "d-no-t-2"]),
         (7000, ["d-pick", "d-pick-t"]),
-        (7900, ["d-claude", "d-claude-ic", "d-claude-t"]),
+        (7800, ["d-rule"]),
     ],
     4: [
         (300, ["r-gif", "r-gif-cap"]),
-        (1200, ["r1-num", "r1-num-t", "r1-text"]),
-        (2400, ["r2-num", "r2-num-t", "r2-text"]),
-        (3000, ["r-chart"]),
-        (4300, ["r3-num", "r3-num-t", "r3-text"]),
-        (5300, ["r-ret", "r-ret-t"]),
+        (1200, ["r1"]),
+        (2300, ["r2", "r-chart"]),
+        (3800, ["r3"]),
+        (4600, ["r-ret", "r-ret-t"]),
     ],
     5: [
         (300, ["x-before", "x-before-cap"]),
         (1200, ["x-after", "x-after-cap"]),
-        (2200, ["x-read-1", "x-read-t-1"]),
-        (3100, ["x-read-2", "x-read-t-2"]),
-        (4100, ["x-stat", "x-prop", "x-prop-v"]),
-        (5000, ["x-err", "x-err-l"]),
-        (5800, ["x-note"]),
+        (2200, ["x-reads"]),
+        (3400, ["x-ans-l", "x-ans", "x-truth", "x-note"]),
     ],
-    6: [(300 + 600 * i, [f"g-card-{i}", f"g-ic-{i}", f"g-num-{i}", f"g-desc-{i}"]) for i in range(4)],
 }
 
 
@@ -109,9 +98,9 @@ def main(src: str, dst: str) -> None:
         p = tmp / f"ppt/slides/slide{n}.xml"
         xml = p.read_text(encoding="utf-8")
         names = {m.group(2): m.group(1) for m in re.finditer(r'<p:cNvPr id="(\d+)" name="([^"]+)"', xml)}
-        if "<p:timing>" in xml or "<p:transition" in xml:
-            raise SystemExit(f"slide{n} already has timing/transition")
-        add = '<p:transition spd="med"><p:fade/></p:transition>' + timing(steps, names)
+        if "<p:timing>" in xml:
+            raise SystemExit(f"slide{n} already has timing")
+        add = timing(steps, names)
         xml = (
             xml.replace("</p:clrMapOvr>", "</p:clrMapOvr>" + add, 1)
             if "</p:clrMapOvr>" in xml
