@@ -32,7 +32,7 @@ def test_solve_reads_the_controls_at_most_once(cid):
 
 def test_tilt_height_takes_the_tilt_from_the_set_reply():
     _, reads, _ = _solve("um-tilt-height")
-    assert reads == 0
+    assert reads == 1  # measure.refocus reads the view once; the solver's tilts come from the set replies
 
 
 def test_known_controls_end_with_solve():

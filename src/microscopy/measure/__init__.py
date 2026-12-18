@@ -11,8 +11,8 @@ Implemented (all build-order packages, 1-11, in strategy/README.md):
     um-pic-grating-duty   rim-box fit per tooth at ~11 periods, w / p         (duty.py, strategy um-pic-grating-duty.md)
     um-pic-spiral-pitch   rays from a phase-fitted centre, median period      (spiral.py)
     um-lens-pillar-diameter  lattice fold into one cell, half-rim radial edge (pillar.py)
-    um-tilt-height        sidewall band at the start tilt, h = band / sin t   (bands.py)
-    um-pic-cladding       two rim-box bands, oxide / nitride                  (bands.py)
+    um-tilt-height        wall band at 2-3 tilts with the floor seen, band = h sin t (bands.py)
+    um-pic-cladding       two step heights from tilted views (cladding.py); flat two-band fallback (bands.py)
 All 16 challenges have a solver. A solver that finds nothing returns no answer; the orchestrator then submits its
 placeholder (FALLBACK_VALUE), which scores 0 like no answer.
 

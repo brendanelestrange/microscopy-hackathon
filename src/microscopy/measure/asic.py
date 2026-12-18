@@ -443,17 +443,96 @@ MIN_TRACK_PX = 30.0  # the task's floor for a width reading; below it the readin
 MAX_MAG = 40000.0  # M1 at 45 px needs ~37000; 32000 was accepted in the scored M1 run
 WINDOW_MIN_M = 100e-6  # the four bands span ~195 um by ~400 um; anything smaller than this is not the window
 SKIP_ROWS = 32  # the first ~25 scan lines of live frames are displaced sideways
-POLARITY_CAP = 0.6  # bright-stripe = track is an argument, not a checked fact: never report more than this
+POLARITY_CAP = 0.4  # below the 0.5 auto-submit threshold: the measurand is not established. On the scored M1 frames
+#                     both half-height stripes (187 / 263-273 nm) were rejected, and on sandbox seed 1 the bright-stripe
+#                     reading of one band moves +-10 % with hv and detector (band 1 BSE: 196 nm at 2.5 kV, 233 at 30 kV)
 BAND_M = 49e-6  # band width incl. gutter: 48.4-50.6 um in the four scored overviews, 49.6-51 um at mag 800
 BAND_TOL = 0.12  # 3 bands in the span would be -25 %, 5 bands +25 %: 12 % separates them and covers the 4 % seen
 NO_IDENTITY_CAP = 0.2  # band count or window edge not confirmed: the value may be from the wrong band
+WINDOW_HEIGHT_M = 400e-6  # the bands are ~400 um tall (324 px at mag 100 in the scored and the sandbox overviews)
 
 
-def find_window(img: np.ndarray) -> dict:
+TEXTURE_BLK = 4  # px block for the texture map: a band is ~39 px at mag 100, so ~10 blocks across each band
+TEXTURE_RATIO = 1.5  # banded part vs die in median gradient energy: 1.66-6.5 on the 14 scored overviews it found,
+#                      0.98-1.13 where the box had locked onto noise (defocused first overviews)
+
+
+def find_window(img: np.ndarray, pixel: float = WINDOW_HFW_M / 1024) -> dict:
     """The banded part of the window in a wide frame at srot 0: its left edge, right end, rows and band splits (px).
 
-    The bands are brighter than the die around them (4 scored overviews: 6-57 robust sd in the column medians);
-    the track-free strip on the right is not, so `right` is the end of band 4, not the window's right rim.
+    Two finders, each accepted only if its span is 4 band widths within BAND_TOL:
+    1. brightness (`_bright_window`): right on the defocused first overview of all 12 scored runs, where the bands
+       are a brighter patch and the tracks are not resolved;
+    2. texture (`_texture_window`): once the column is focused the die is as bright as the window or clipped white
+       (23 of 25 later scored overviews: "no bright columns" / "nothing brighter than the die"), but the bands are
+       the only textured area. `method` says which one answered.
+    """
+
+    def span_ok(q: dict) -> bool:
+        return bool(q["ok"]) and abs((q["right"] - q["left"]) * pixel / (N_BANDS * BAND_M) - 1) <= BAND_TOL
+
+    win = _bright_window(img)
+    if span_ok(win):
+        return {**win, "method": "bright"}
+    tex = _texture_window(img, pixel)
+    if span_ok(tex) and tex["ratio"] >= TEXTURE_RATIO:
+        return {**tex, "method": "texture"}
+    why = f"bright: {win.get('why', 'span is not 4 bands')}; texture: {tex.get('why', 'span or contrast not a window')}"
+    return {"ok": False, "why": why}
+
+
+def _texture_window(img: np.ndarray, pixel: float) -> dict:
+    """The banded part as the box of 4 bands x 400 um with the most gradient energy relative to its surround.
+
+    Each row's median is removed first (scan streaks run the full width of the die), and both gradient directions
+    count: at mag 100 the x-running M1/M3 tracks show only as horizontal moire, which |d/dx| alone misses (it put the
+    left edge on the M1/M2 gutter in scored M4 frames 42 and 52). The left and right ends are where the column energy
+    crosses halfway between the die and the box. Band splits are not looked for: `splits_seen` stays False.
+    """
+    a = opm.as_float(img)
+    h, w = a.shape
+    a = a - np.median(a, axis=1)[:, None]
+    e = np.zeros_like(a)
+    e[:, :-1] += np.abs(np.diff(a, axis=1))
+    e[:-1] += np.abs(np.diff(a, axis=0))
+    blk = TEXTURE_BLK
+    hb, wb = h // blk, w // blk
+    t = e[:hb * blk, :wb * blk].reshape(hb, blk, wb, blk).mean(axis=(1, 3))
+    t = t / (float(np.median(t)) + 1e-9)
+    t = np.minimum(t, np.percentile(t, 99))  # a few clipped rims and dust must not outweigh the area
+    bw = round(N_BANDS * BAND_M / pixel / blk)
+    bh = round(WINDOW_HEIGHT_M / pixel / blk)
+    if bw < 8 or bh < 8 or bw + 4 >= wb or bh + 4 >= hb:
+        return {"ok": False, "why": "the view does not fit the window"}
+    box = ndimage.uniform_filter(t, size=(bh, bw), mode="constant")
+    score = box - ndimage.uniform_filter(t, size=(bh + bh // 2, 2 * bw), mode="constant")  # box minus its surround
+    score[:bh // 2] = score[hb - bh // 2:] = -np.inf  # whole box inside the frame
+    score[:, :bw // 2] = score[:, wb - bw // 2:] = -np.inf
+    cy, cx = np.unravel_index(int(np.argmax(score)), score.shape)
+    rows = slice(cy - bh // 2 + bh // 8, cy + bh // 2 - bh // 8)  # away from the top and bottom rims
+    col = ndimage.uniform_filter1d(np.median(t[rows], axis=0), 3)
+    lo = max(cx - bw, 0)
+    out = float(np.median(col[lo:max(cx - bw // 2 - bw // 8, lo + 1)]))  # the die left of the box
+    ins = float(np.median(col[cx - bw // 2 + 2:cx + bw // 2 - 2]))
+    lab, _n = ndimage.label(col > (out + ins) / 2)
+    best = None
+    for q in ndimage.find_objects(lab):  # the run of textured columns that overlaps the box most
+        overlap = min(q[0].stop, cx + bw // 2) - max(q[0].start, cx - bw // 2)
+        if best is None or overlap > best[0]:
+            best = (overlap, q[0].start, q[0].stop)
+    if best is None:
+        return {"ok": False, "why": "no textured columns"}
+    left, right = best[1] * blk, best[2] * blk
+    return {"ok": True, "left": left, "right": right, "top": int((cy - bh // 2) * blk),
+            "bottom": int((cy + bh // 2) * blk), "band_px": (right - left) / N_BANDS, "gutters": [],
+            "splits_seen": [False] * (N_BANDS - 1), "edge_seen": bool(left > 2 * blk),
+            "ratio": ins / (out + 1e-9), "level_sd": 0.0}
+
+
+def _bright_window(img: np.ndarray) -> dict:
+    """Brightness finder: the bands are brighter than the die around them (4 scored first overviews: 6-57 robust sd
+    in the column medians); the track-free strip on the right is not, so `right` is the end of band 4, not the
+    window's right rim.
     """
     a = ndimage.median_filter(opm.as_float(img), size=(5, 1))  # 1-row bright scan dashes are not structure
     h, w = a.shape
@@ -626,7 +705,7 @@ def _solve_band_track(inst: Instrument, level: int) -> Result | None:
     m._set(inst, "window view", mag=0.127 / WINDOW_HFW_M, srot=0.0, res=m.RES, dwell=1e-6)
     img, ro = m._frame(inst, "window frame")
     p = m._pixel(ro)
-    win = find_window(img)
+    win = find_window(img, p)
     trace.emit("measure", "window", params={k: v for k, v in win.items() if k != "runs"})
     if not win["ok"] or (win["right"] - win["left"]) * p < WINDOW_MIN_M or (win["bottom"] - win["top"]) * p < WINDOW_MIN_M:
         return None
@@ -679,8 +758,10 @@ def _solve_band_track(inst: Instrument, level: int) -> Result | None:
     g.check("G4 stripes: >= 3 periods, widths within 5 %", f0["n"] >= 3 and f0["spread_px"] <= 0.05 * f0["W_px"])
     g.check("G5 blur", f0["sigma_px"] <= max(3.0, 2 * tol * f0["W_px"]))
     g.check("G5 not clipped", f0["clipped"] <= exposure.MAX_CLIPPED)
-    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
-    conf = min(g.confidence, POLARITY_CAP if edge and count else NO_IDENTITY_CAP)
+    agree = g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
+    # low unless the band is confirmed (window edge, 4 bands, band edges in view) and two frames agree: sandbox
+    # seed 1 M1 reported 0.60 with the band not whole and A/B failing, on a stripe that was the 114 nm edge rim
+    conf = min(g.confidence, POLARITY_CAP if edge and count and band_whole and agree else NO_IDENTITY_CAP)
     dark = float(np.mean([f["dark_px"] * f["pixel"] for f in good]))
     pitch = float(np.mean([f["pitch_px"] * f["pixel"] for f in good]))
     why = (f"M{level}: band {level} of {N_BANDS} from the window's left edge, tracks along {'x' if horizontal else 'y'}; "
