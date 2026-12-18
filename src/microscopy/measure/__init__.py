@@ -6,7 +6,7 @@ Implemented (all build-order packages, 1-11, in strategy/README.md):
     um-lens-period        2-D lattice basis, ML frequency + projection comb   (strategy um-lens-period.md)
     um-lens-diameter      720 rim rays, erf fit with inside slope, circle fit (strategy um-lens-diameter.md)
     um-asic-pad           strip edge fits on 4 sides, line per side           (asic.py, strategy um-asic-pad.md)
-    um-asic-m1..m4-width  N-th step of tracks from the left, rim-box fit      (asic.py, strategy um-asic-mN-width.md)
+    um-asic-m1..m4-width  k-th band from the window's left edge, stripe width  (asic.py; step count on the fake)
     um-mems-width, -gap   rim-box fit on every interior finger                (comb.py, strategies um-mems-*.md)
     um-pic-grating-duty   rim-box fit per tooth at ~11 periods, w / p         (duty.py, strategy um-pic-grating-duty.md)
     um-pic-spiral-pitch   rays from a phase-fitted centre, median period      (spiral.py)

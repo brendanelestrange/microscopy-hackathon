@@ -318,7 +318,272 @@ def track_frame(img: np.ndarray, pixel: float, w_guess_px: float) -> dict:
             "contrast": fit.top - fit.base, "phi_deg": math.degrees(phi), "pixel": pixel}
 
 
+# ---- tracks, live layout: a window of four bands of parallel tracks ----------------------------------------------------
+#
+# Scored runs 2026-12-17 (runs/20261217-21*/22*-um-asic-m*-width-LIVE): the window is a rectangle whose left ~195 um
+# holds four bands, each ~49 um wide and separated by ~2 um gutters, followed by a track-free strip up to the right
+# rim. Band k from the left is Mk; each band is filled with parallel tracks, M1 and M3 running along x, M2 and M4
+# along y. The step-counting solver below it (kept for the fake, which draws four single tracks) counted LINES inside
+# whichever band it sat on, so all four scored answers were wrong.
+
+N_BANDS = 4  # the brief: M1..M4 are the first..fourth band from the left
+WINDOW_HFW_M = 1.27e-3  # mag 100: the view find_window was checked on (frame 0 of the four scored runs)
+BAND_HFW_M = 0.127 / 800  # mag 800, 159 um: one band plus both neighbours; the view band_at_centre was checked on
+TRACK_HFW_M = 16e-6  # first measuring view: M1 (~0.15 um) is ~10 px, M4's ~2.2 um pitch still repeats 7 times
+TARGET_TRACK_PX = 45.0  # zoom so the track is this wide: above the 30 px the 2 % tolerance needs at ~0.5 px per edge
+MIN_TRACK_PX = 30.0  # the task's floor for a width reading; below it the reading is flagged
+MAX_MAG = 40000.0  # M1 at 45 px needs ~37000; 32000 was accepted in the scored M1 run
+WINDOW_MIN_M = 100e-6  # the four bands span ~195 um by ~400 um; anything smaller than this is not the window
+SKIP_ROWS = 32  # the first ~25 scan lines of live frames are displaced sideways
+POLARITY_CAP = 0.6  # bright-stripe = track is an argument, not a checked fact: never report more than this
+BAND_M = 49e-6  # band width incl. gutter: 48.4-50.6 um in the four scored overviews, 49.6-51 um at mag 800
+BAND_TOL = 0.12  # 3 bands in the span would be -25 %, 5 bands +25 %: 12 % separates them and covers the 4 % seen
+NO_IDENTITY_CAP = 0.2  # band count or window edge not confirmed: the value may be from the wrong band
+
+
+def find_window(img: np.ndarray) -> dict:
+    """The banded part of the window in a wide frame at srot 0: its left edge, right end, rows and band splits (px).
+
+    The bands are brighter than the die around them (4 scored overviews: 6-57 robust sd in the column medians);
+    the track-free strip on the right is not, so `right` is the end of band 4, not the window's right rim.
+    """
+    a = ndimage.median_filter(opm.as_float(img), size=(5, 1))  # 1-row bright scan dashes are not structure
+    h, w = a.shape
+    blk = 8  # block mean: cuts pixel noise 8x while a band (39 px at mag 100) still spans ~5 blocks
+    b = a[:h // blk * blk, :w // blk * blk].reshape(h // blk, blk, w // blk, blk).mean(axis=(1, 3))
+    bg = float(np.median(b))
+    sd = 1.4826 * float(np.median(np.abs(b - bg))) + 1e-9
+    mask = ndimage.binary_closing(b > bg + 3 * sd, structure=np.ones((3, 3)))  # 3 sd: the faintest band was 6 sd
+    lab, n = ndimage.label(mask)
+    if n == 0:
+        return {"ok": False, "why": "nothing brighter than the die"}
+    sizes = ndimage.sum(mask, lab, range(1, n + 1))
+    sl = ndimage.find_objects(lab)[int(np.argmax(sizes))]
+    r0, r1 = sl[0].start * blk, sl[0].stop * blk
+    c0, c1 = sl[1].start * blk, sl[1].stop * blk
+    inner = slice(r0 + (r1 - r0) // 8, r1 - (r1 - r0) // 8)  # away from the top and bottom rims
+    col = np.median(a[inner], axis=0)
+    out = np.concatenate([col[:max(c0 - 2 * blk, 1)], col[min(c1 + 2 * blk, w - 1):]])
+    cbg = float(np.median(out))
+    csd = 1.4826 * float(np.median(np.abs(out - cbg))) + 1e-9
+    lo, hi = max(c0 - 2 * blk, 0), min(c1 + 2 * blk, w)
+    on = col[lo:hi] > cbg + 3 * csd
+    idx = np.flatnonzero(on)
+    if len(idx) < 8:
+        return {"ok": False, "why": "no bright columns in the block"}
+    left, right = lo + int(idx[0]), lo + int(idx[-1]) + 1
+    # gutters: columns that fall below 60 % of their neighbourhood's height above the die (a gutter is ~2 px at
+    # mag 100 and drops to die level; 60 % leaves room for its blur into the bands)
+    width = (right - left) / N_BANDS
+    span = col[left:right] - cbg
+    near = ndimage.median_filter(span, size=max(int(width / 2) | 1, 3), mode="nearest")
+    glab, _gn = ndimage.label(span < 0.6 * near)
+    gutters = [left + (q[0].start + q[0].stop) / 2 for q in ndimage.find_objects(glab)]
+    # only dips near a quarter point count: rims, dust and a dim band also dip
+    splits = [left + k * width for k in range(1, N_BANDS)]
+    seen = [any(abs(gt - sp) <= 0.15 * width for gt in gutters) for sp in splits]
+    edge_seen = left > 2 * blk and float(np.median(col[max(left - 3 * blk, 0):left - 2])) < cbg + 3 * csd
+    return {"ok": True, "left": left, "right": right, "top": r0, "bottom": r1, "band_px": width,
+            "gutters": [round(float(q), 1) for q in gutters], "splits_seen": seen,
+            "edge_seen": bool(edge_seen), "level_sd": float((np.median(col[left:right]) - cbg) / csd)}
+
+
+def texture_profile(img: np.ndarray, blk: int = 16) -> tuple[np.ndarray, np.ndarray]:
+    """Per column block: (energy of vertical lines, energy of horizontal lines) = median |d/dx|, |d/dy|.
+
+    The median over rows ignores scan streaks and the few rows they displace; blk 16 px = 2.5 um at mag 800, about
+    one gutter, so a band edge is placed to a block. Limit: tracks along x show only if at least half of the rows
+    lie on an edge, i.e. a pitch up to ~8 rows (live at mag 800: M1 2.9, M3 5.8 rows; the 14 px M4 runs along y).
+    """
+    a = opm.as_float(img)[SKIP_ROWS:]
+    a = (a - np.median(a)) / (np.percentile(a, 95) - np.percentile(a, 5) + 1e-9)
+    n = a.shape[1] // blk * blk
+    ev = np.median(np.abs(np.diff(a, axis=1)), axis=0)[:n - blk].reshape(-1, blk).mean(axis=1)
+    eh = np.median(np.abs(np.diff(a, axis=0)), axis=0)[:n - blk].reshape(-1, blk).mean(axis=1)
+    return ev, eh
+
+
+def band_at_centre(img: np.ndarray, blk: int = 16) -> dict:
+    """Which band the frame centre sits in at the mag-800 view: its edges (px), track direction and neighbours.
+
+    Blocks are labelled V (tracks along y), H (along x) or plain by comparing the two energies with each other and
+    with the quietest tenth of the frame (the track-free die or strip, when one is in view).
+    """
+    ev, eh = texture_profile(img, blk)
+    floor = float(np.percentile(np.minimum(ev, eh), 10)) + 1e-9
+    kind = np.full(len(ev), "P")
+    # 1.3x: sharp bands differ 3-70x between the two directions, the defocused M1 band of the M3 run 1.4x
+    kind[(ev > 1.3 * eh) & (ev > 1.5 * floor)] = "V"
+    kind[(eh > 1.3 * ev) & (eh > 1.5 * floor)] = "H"
+    runs, start = [], 0
+    for i in range(1, len(kind) + 1):
+        if i == len(kind) or kind[i] != kind[start]:
+            runs.append((str(kind[start]), start * blk, i * blk))
+            start = i
+    runs = [r for r in runs if r[2] - r[1] >= 3 * blk or r[0] == "P"]  # a 1-2 block run is a gutter or a rim
+    merged: list[tuple[str, int, int]] = []
+    for r in runs:
+        if merged and merged[-1][0] == r[0]:
+            merged[-1] = (r[0], merged[-1][1], r[2])
+        else:
+            merged.append(r)
+    big = [r for r in merged if r[2] - r[1] >= 6 * blk]  # 15 um at mag 800: a band is 49 um, a gutter 2 um
+    mid = img.shape[1] / 2
+    here = [r for r in big if r[1] <= mid < r[2]]
+    if not here or here[0][0] == "P":
+        return {"ok": False, "why": "frame centre is not on a band", "runs": big}
+    i = big.index(here[0])
+    left = big[i - 1][0] if i > 0 else None
+    right = big[i + 1][0] if i + 1 < len(big) else None
+    whole = here[0][1] > 0 and here[0][2] < (len(kind)) * blk
+    return {"ok": True, "kind": here[0][0], "start": here[0][1], "stop": here[0][2], "left": left, "right": right,
+            "whole": bool(whole), "runs": big}
+
+
+def stripe_frame(img: np.ndarray, pixel: float, strip: int = 16) -> dict:
+    """Widths of the bright and the dark stripes of upright parallel tracks, at half height, in px.
+
+    Rows are taken in strips of 16 (median over the strip's rows): live frames displace groups of scan lines sideways
+    and carry bright 1-row streaks, so no profile is averaged over the whole frame. Each strip gives sub-pixel
+    crossings of the level halfway between its dark and bright plateaus; whole stripes only (both edges in the frame).
+    The medians over all strips are the reading. sigma_px is the blur a Gaussian-blurred edge of the measured slope
+    has (sharpen.sharpen's score).
+    """
+    a = opm.as_float(img)[SKIP_ROWS:]
+    span = float(np.percentile(a, 90) - np.percentile(a, 10)) + 1e-9
+    bright, dark, pitch, sig = [], [], [], []
+    for r in range(0, a.shape[0] - strip + 1, strip):
+        f = ndimage.gaussian_filter1d(np.median(a[r:r + strip], axis=0), 1.0)  # 1 px: under 1 % of a 30 px width
+        lo, hi = np.percentile(f, 10), np.percentile(f, 90)
+        if hi - lo < 0.5 * span:  # a strip off the tracks (gutter, strip, streak): half the frame's contrast or less
+            continue
+        mid = (lo + hi) / 2
+        lo, hi = float(np.median(f[f < mid])), float(np.median(f[f >= mid]))  # plateau levels, not the tails
+        mid = (lo + hi) / 2
+        # hysteresis at 30 % / 70 % of the step: plateau noise that touches the halfway level is not an edge
+        state = np.zeros(len(f), np.int8)
+        state[f > lo + 0.7 * (hi - lo)] = 1
+        state[f < lo + 0.3 * (hi - lo)] = -1
+        k = np.flatnonzero(state)
+        if len(k) < 4:
+            continue
+        flips = np.flatnonzero(state[k][1:] != state[k][:-1])
+        x, rising = [], []
+        for j in flips:
+            i0, i1 = int(k[j]), int(k[j + 1])  # last sample on one plateau, first on the other
+            seg = f[i0:i1 + 1] - mid
+            c = np.flatnonzero((seg[:-1] < 0) != (seg[1:] < 0))
+            if len(c) != 1:  # the flank crosses the halfway level more than once: no clean edge here
+                x, rising = [], []
+                break
+            q = int(c[0])
+            x.append(i0 + q + seg[q] / (seg[q] - seg[q + 1]))
+            rising.append(state[i1] > 0)
+            sig.append((hi - lo) / (abs(seg[q + 1] - seg[q]) * math.sqrt(2 * math.pi) + 1e-12))
+        if len(x) < 3:
+            continue
+        x, rising = np.array(x), np.array(rising)
+        w = np.diff(x)
+        bright.extend(w[rising[:-1]].tolist())
+        dark.extend(w[~rising[:-1]].tolist())
+        pitch.extend((x[2:] - x[:-2]).tolist())
+    if len(bright) < 3 or len(dark) < 3:
+        return {"ok": False, "why": "fewer than 3 whole stripes"}
+    wb, wd, p = float(np.median(bright)), float(np.median(dark)), float(np.median(pitch))
+    mad = 1.4826 * float(np.median(np.abs(np.array(bright) - wb)))
+    lo_clip, hi_clip = float(np.mean(a <= 0)), float(np.mean(a >= 65535))
+    return {"ok": True, "W_px": wb, "dark_px": wd, "pitch_px": p, "n": len(bright), "spread_px": mad,
+            "sigma_px": float(np.median(sig)), "clipped": max(lo_clip, hi_clip), "pixel": pixel}
+
+
 def solve_track(inst: Instrument, level: int) -> Result:
+    """Band path (live layout) first; the step-counting path only when no window is in the wide view (the fake)."""
+    res = _solve_band_track(inst, level)
+    if res is not None:
+        return res
+    res = _solve_step_track(inst, level)
+    # no window was found, so "the k-th band from the left" was never established: only the fake looks like this
+    res.confidence = min(res.confidence, NO_IDENTITY_CAP)
+    res.why = "no banded window in the 1.27 mm view, step-counting fallback (identity not confirmed): " + res.why
+    return res
+
+
+def _solve_band_track(inst: Instrument, level: int) -> Result | None:
+    """find the window at srot 0 -> centre band `level` -> check the band -> tracks upright -> stripe widths."""
+    m = _api()
+    from microscopy.measure import exposure
+
+    g = m.Gates()
+    tol = _tolerance(f"um-asic-m{level}-width")
+    m._set(inst, "window view", mag=0.127 / WINDOW_HFW_M, srot=0.0, res=m.RES, dwell=1e-6)
+    img, ro = m._frame(inst, "window frame")
+    p = m._pixel(ro)
+    win = find_window(img)
+    trace.emit("measure", "window", params={k: v for k, v in win.items() if k != "runs"})
+    if not win["ok"] or (win["right"] - win["left"]) * p < WINDOW_MIN_M or (win["bottom"] - win["top"]) * p < WINDOW_MIN_M:
+        return None
+    u = win["left"] + (level - 0.5) * win["band_px"]
+    v = (win["top"] + win["bottom"]) / 2
+    box = (slice(int(v - 1), int(v + 1)), slice(int(u - 1), int(u + 1)))
+    moved = m._centre_on_box(inst, box, ro, f"centre band {level} of the window", dead_frac=0.0,
+                             also={"mag": 0.127 / BAND_HFW_M})
+    img, ro = m._frame(inst, "band frame")
+    band = band_at_centre(img)
+    trace.emit("measure", "band", params=band)
+    pb = m._pixel(ro)
+    band_whole = bool(band["ok"] and band["whole"] and abs((band["stop"] - band["start"]) * pb / BAND_M - 1) <= 0.15)
+    if band_whole and moved:  # both band edges in view, a band's width apart: put its middle at the frame centre
+        uc = (band["start"] + band["stop"]) / 2
+        box = (slice(383, 385), slice(int(uc - 1), int(uc + 1)))
+        m._centre_on_box(inst, box, ro, "centre between the band's edges", dead_frac=0.02)
+    # M1/M3 run along x and M2/M4 along y in all four scored scenes; if the band check failed, go by that
+    horizontal = band["kind"] == "H" if band["ok"] else level % 2 == 1
+    m._set(inst, "zoom on the tracks, tracks upright", mag=0.127 / TRACK_HFW_M,
+           srot=math.pi / 2 if horizontal else 0.0, dwell=1.5e-6)
+    img, ro = exposure.unclipped_frame(inst)
+    fa = stripe_frame(img, m._pixel(ro))
+    if fa["ok"] and fa["W_px"] < MIN_TRACK_PX:
+        mag = min(float(ro.get("mag") or 0.127 / TRACK_HFW_M) * TARGET_TRACK_PX / fa["W_px"], MAX_MAG)
+        m._set(inst, "zoom so the track is 45 px wide", mag=mag)
+        img, ro = exposure.unclipped_frame(inst)
+        fa = stripe_frame(img, m._pixel(ro))
+    focus, fa = sharpen.sharpen(inst, fa, stripe_frame, tol)
+    frames = [fa]
+    if not sharpen.spent(focus):
+        img, ro = m._frame(inst, "frame B")
+        frames.append(stripe_frame(img, m._pixel(ro)))
+    good = [f for f in frames if f.get("ok")]
+    debug = {"window": win, "band": band, "frames": frames, "sharpen": focus, "horizontal": horizontal}
+    if not good:
+        return Result({}, 0.0, f"M{level}: band {level} reached but no stripes could be measured there", debug=debug)
+    vals = [f["W_px"] * f["pixel"] for f in good]
+    value = float(np.mean(vals))
+    f0 = good[-1]
+    edge = g.check("identity: window left edge seen", win["edge_seen"] and moved)
+    span = (win["right"] - win["left"]) * p
+    count = g.check("identity: 4 bands (span = 4 band widths, gutters at the quarter points)",
+                    all(win["splits_seen"]) and abs(span / (N_BANDS * BAND_M) - 1) <= BAND_TOL)
+    g.check("identity: centre is on a band with both edges in view", band_whole)
+    g.check("identity: M1/M3 along x, M2/M4 along y", band["ok"] and (band["kind"] == "H") == (level % 2 == 1))
+    g.check("identity: outside the window left of M1 / track-free strip right of M4",
+            band["ok"] and (level not in (1, N_BANDS) or (band["left"] if level == 1 else band["right"]) in ("P", None)))
+    g.check("G4 sampling: track >= 30 px", f0["W_px"] >= MIN_TRACK_PX)
+    g.check("G4 stripes: >= 3 periods, widths within 5 %", f0["n"] >= 3 and f0["spread_px"] <= 0.05 * f0["W_px"])
+    g.check("G5 blur", f0["sigma_px"] <= max(3.0, 2 * tol * f0["W_px"]))
+    g.check("G5 not clipped", f0["clipped"] <= exposure.MAX_CLIPPED)
+    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
+    conf = min(g.confidence, POLARITY_CAP if edge and count else NO_IDENTITY_CAP)
+    dark = float(np.mean([f["dark_px"] * f["pixel"] for f in good]))
+    pitch = float(np.mean([f["pitch_px"] * f["pixel"] for f in good]))
+    why = (f"M{level}: band {level} of {N_BANDS} from the window's left edge, tracks along {'x' if horizontal else 'y'}; "
+           f"BRIGHT stripe {value * 1e9:.0f} nm ({f0['W_px']:.1f} px, {f0['n']} stripes), dark stripe "
+           f"{dark * 1e9:.0f} nm, pitch {pitch * 1e9:.0f} nm. Bright = metal track is assumed, not verified: if the "
+           f"track is the dark stripe the answer is {dark * 1e9:.0f} nm. Gates failed: {g.failed() or 'none'}")
+    debug.update(gates=g.passed, dark_m=dark, pitch_m=pitch)
+    return Result({"value": value}, conf, why, debug=debug)
+
+
+def _solve_step_track(inst: Instrument, level: int) -> Result:
     m = _api()
     g = m.Gates()
     hfw = m.FOV_M[f"um-asic-m{level}-width"]
