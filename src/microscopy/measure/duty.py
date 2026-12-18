@@ -143,6 +143,13 @@ def duty_frame(img: np.ndarray, pixel: float) -> dict:
         out["fold_duty"] = fold["duty"]
         return out
     fold["rim_box"] = out.get("duty") if out.get("ok") else out.get("why")
+    # The keys solve_duty and sharpen read from a tooth fit. Scored run 2026-12-17 (SEMTWIN_KEY2): without them the
+    # solver died on KeyError 'W_px'. The fold fits no blur and no per-tooth spread: blur 0 stops the tuning loop,
+    # spread 1 fails the uniformity gate, so the confidence says the reading is the coarser kind.
+    w = fold["duty"] * fold["P_px"]
+    for k, v in (("width_px", w), ("W_px", w), ("sigma_px", 0.0), ("width_spread", 1.0), ("pixel", pixel),
+                 ("n_fingers", 0)):
+        fold.setdefault(k, v)
     return fold
 
 
