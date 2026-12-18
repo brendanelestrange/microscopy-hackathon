@@ -200,3 +200,9 @@ TOOL_SECONDS = {"refocus": 160, "run_stage/align": 70, "run_stage/locate": 75, "
 # and fall back to the normal pipeline if they are off. Off until the team agrees it is within the rules and one
 # run on a second key has shown that the settings carry over.
 USE_RECORDED_SETTINGS = False
+
+# Scripted pipeline: measure again when the reading is doubtful (orchestrator.retry_measure).
+MEASURE_RETRIES = 2  # one refocus-and-measure, one locate-again-and-measure
+MEASURE_RETRY_BELOW = 0.75  # scored 2026-12-17: every submitted reading at confidence <= 0.67 was wrong
+MEASURE_RETRY_UNTIL_S = 300.0  # a retry takes 30-100 s; leaves the submit deadline (540 s) well clear
+MEASURE_RETRY_MAX_WRITES = 100  # refocus (<= 30) + one solve (<= 40) must still fit in the 180-action budget

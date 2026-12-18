@@ -92,10 +92,46 @@ def run(
     """
     stages = run_stages(inst, briefing)
     final = stages.get(PIPELINES[briefing.kind][-1]) or Result(answer={}, confidence=0.0, why="final stage missing")
+    if briefing.kind == "measure":
+        final = retry_measure(inst, briefing, final)
+        stages[PIPELINES[briefing.kind][-1]] = final
     if not valid_answer(briefing.kind, final.answer):
         final = fallback_result(briefing, final)
     final.debug["stages"] = {k: {"answer": v.answer, "confidence": v.confidence, "why": v.why} for k, v in stages.items()}
     return finalize(inst, briefing, final, dry_run, confirm)
+
+
+def retry_measure(inst: Instrument, briefing: Briefing, first: Result) -> Result:
+    """Measure again while the reading is doubtful and the budget allows; keep the most confident valid reading.
+
+    Scored runs 2026-12-17: twelve runs submitted a reading their own gates had failed (or none) after 27-160 s of
+    the 540 s, and all twelve were wrong. A wrong answer scores 0, so the time a retry costs is worth paying.
+    Retry 1 refocuses and stigmates the view the solver left, then measures. Retry 2 runs locate again first, for the
+    runs where locate's match was weak and the solver never saw the feature.
+    """
+    best = first
+    for n in range(config.MEASURE_RETRIES):
+        if valid_answer("measure", best.answer) and best.confidence >= config.MEASURE_RETRY_BELOW:
+            break
+        if elapsed_s(inst) > config.MEASURE_RETRY_UNTIL_S or inst.ledger.writes > config.MEASURE_RETRY_MAX_WRITES:
+            break
+        try:
+            if n == 0:
+                measure.refocus(inst)
+            else:
+                STAGE_MODULES["locate"].solve(inst, briefing)
+            res = measure.solve(inst, briefing)
+        except Exception as e:  # noqa: BLE001 - a failed retry must not lose the reading we have
+            inst.ledger.log("measure_retry", module="orchestrator", n=n + 1, error=f"{type(e).__name__}: {e}")
+            continue
+        ok = valid_answer("measure", res.answer)
+        inst.ledger.log("measure_retry", module="orchestrator", n=n + 1, answer=res.answer, confidence=res.confidence,
+                        why=res.why, kept=bool(ok and (not valid_answer("measure", best.answer)
+                                                       or res.confidence > best.confidence)))
+        if ok and (not valid_answer("measure", best.answer) or res.confidence > best.confidence):
+            res.why = f"retry {n + 1}: {res.why}"
+            best = res
+    return best
 
 
 def fallback_result(briefing: Briefing, failed: Result) -> Result:
