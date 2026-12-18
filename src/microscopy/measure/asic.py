@@ -290,7 +290,8 @@ def solve_track(inst: Instrument, level: int) -> Result:
     frames.append(track_frame(img, m._pixel(ro), W0 / m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good:
-        return Result({"value": W0}, 0.1, "box fit failed: 60 um-view width", debug={"frames": frames})
+        return Result({"value": W0}, 0.1, "box fit failed: 60 um-view width",
+                      debug={"frames": frames, "W0": W0, "identified": identified})
     vals = [f["W_px"] * f["pixel"] for f in good]
     value = float(np.mean(vals))
     f0 = good[0]
@@ -304,4 +305,5 @@ def solve_track(inst: Instrument, level: int) -> Result:
         frames[0]["sharpen"] = focus
     why = (f"M{level}: step {level} of {len(steps)} from the left; box fit with edge rims, "
            f"{f0['W_px']:.1f} px, blur {f0['sigma_px']:.1f} px; gates failed: {g.failed() or 'none'}")
-    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "W0": W0, "gates": g.passed})
+    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "W0": W0, "gates": g.passed,
+                                                              "identified": identified})

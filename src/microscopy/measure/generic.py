@@ -1,7 +1,8 @@
 """Generic one-frame measurement: Otsu threshold + run lengths along the dominant axis (main's old edges.py).
 
 Kept only as the agent tool's last resort (feature.measure_feature) when a challenge's own frame method finds
-nothing; solve() never uses it. Also defines Measurement, the agent tool's return type.
+nothing; solve() never uses it. Runs shorter than 1 / tolerance px give no value (NaN): on live frames those were scan
+streaks. Also defines Measurement, the agent tool's return type.
 """
 
 from __future__ import annotations
@@ -84,5 +85,13 @@ def measure_feature(img: np.ndarray, ro: dict, spec: TargetSpec) -> Measurement:
         px = float(w[-1] / w[0])
     is_ratio = q in ("duty", "ratio")
     value = px if is_ratio else px * pixel_size(ro)
-    return Measurement(value, px, len(samples), _spread(samples), "otsu-runs",
-                       {"vertical": vertical, "n_widths": len(widths), "n_gaps": len(gaps)})
+    details = {"vertical": vertical, "n_widths": len(widths), "n_gaps": len(gaps)}
+    # Run lengths are whole pixels from a thresholded mask: +-1 px per run, so a run must be >= 1 / tolerance px
+    # to carry the tolerance. On live frames the shorter runs were scan streaks (bursts of 2-3 rows): 3-7 px "widths"
+    # read as 3e-7..9e-7 m on three different challenges. Such runs give no value.
+    if q != "diameter" and samples:
+        scale = float(np.median(samples))
+        if scale < 1.0 / spec.tolerance:
+            value = px = float("nan")
+            details["no_value"] = f"runs of {scale:.0f} px: below 1/tolerance ({1.0 / spec.tolerance:.0f} px)"
+    return Measurement(value, px, len(samples), _spread(samples), "otsu-runs", details)
