@@ -96,7 +96,8 @@ def solve_cladding(inst: Instrument) -> Result:
     box = (slice(380, 388), slice(int(c) - 4, int(c) + 4))
     if m._centre_on_box(inst, box, ro, "centre the two bands", dead_frac=0.0):
         img, ro = m._frame(inst, "centred band frame")
-        f0 = cladding_frame(img, m._pixel(ro)) if cladding_frame(img, m._pixel(ro)).get("ok") else f0
+        fc = cladding_frame(img, m._pixel(ro))  # once (it was computed twice)
+        f0 = fc if fc.get("ok") else f0
     # Tune at 20 um first: at the zoomed view align's leftover focus error (up to 65 um on the fake) is ~17 px of blur,
     # where a box fit's sigma no longer tracks blur (see duty.py).
     tuned, _ = sharpen.sharpen(inst, f0, cladding_frame, tol) if f0.get("ok") else ([], f0)
@@ -106,8 +107,10 @@ def solve_cladding(inst: Instrument) -> Result:
     img, ro = m._frame(inst, "frame A")
     fa = cladding_frame(img, m._pixel(ro))
     t2, fa = sharpen.sharpen(inst, fa, cladding_frame, tol)
-    img, ro = m._frame(inst, "frame B")
-    frames = [fa, cladding_frame(img, m._pixel(ro))]
+    frames = [fa]
+    if not sharpen.spent(t2):  # budget spent while tuning: answer from fa alone
+        img, ro = m._frame(inst, "frame B")
+        frames.append(cladding_frame(img, m._pixel(ro)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, f"band fits failed ({frames[0].get('why')})", debug={"frames": frames})
@@ -211,7 +214,7 @@ def solve_tilt_height(inst: Instrument) -> Result:
     tol = 0.03
     hfw = m.FOV_M["um-tilt-height"]
     m._set(inst, "sidewall view", tilt=START_TILT, mag=0.127 / hfw, res=m.RES, dwell=1.5e-6)
-    t = float(m._controls(inst)["tilt"])
+    t = float(m._control(inst, "tilt"))  # as the set reported it (clamped to the range), else read
     frames = []
     for name in ("frame A", "frame B"):
         img, ro = m._frame(inst, name)

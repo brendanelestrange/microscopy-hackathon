@@ -155,10 +155,10 @@ def solve_spiral(inst: Instrument) -> Result:
         return Result({}, 0.0, f"spiral not found ({f0.get('why')})", debug={"find": f0})
     cx, cy = f0["centre_px"]
     box = (slice(int(cy) - 4, int(cy) + 4), slice(int(cx) - 4, int(cx) + 4))
-    m._centre_on_box(inst, box, ro, "centre the spiral", dead_frac=0.0)
     P0 = f0["P_px"] * pix
     hfw = float(np.clip(40 * P0, 40e-6, 250e-6))
-    m._set(inst, "spiral measurement view", mag=0.127 / hfw, dwell=1.5e-6)
+    m._centre_on_box(inst, box, ro, "centre the spiral and zoom", dead_frac=0.0,
+                     also={"mag": 0.127 / hfw, "dwell": 1.5e-6})
     frames = []
     for name in ("frame A", "frame B"):
         im, r = m._frame(inst, name)
