@@ -63,6 +63,25 @@ def test_calibration_and_summary():
     assert s["expected_total_score"] == pytest.approx(800 / 3)
 
 
+def test_signed_error_per_challenge():
+    """Signed (not absolute) error per challenge, so a bias like the fake scene drawing features too wide shows up."""
+    rows = [{"module": "measure", "challenge_id": "um-mems-width", "rel_err": e, "confidence": 0.5, "correct": False,
+             "score_if_submitted": 0.0}
+            for e in (0.10, 0.12)]
+    rows += [{"module": "measure", "challenge_id": "um-asic-pad", "rel_err": float("nan"), "correct": None}]
+    se = summarize(rows)["modules"]["measure"]["signed_error_per_challenge"]
+    assert se["um-mems-width"]["n"] == 2 and se["um-mems-width"]["mean"] == pytest.approx(0.11)
+    assert se["um-mems-width"]["min"] == pytest.approx(0.10) and se["um-mems-width"]["max"] == pytest.approx(0.12)
+    assert se["um-asic-pad"]["n"] == 0 and math.isnan(se["um-asic-pad"]["mean"])
+
+
+def test_every_challenge_has_a_measure_fov():
+    from microscopy import challenges
+    from microscopy.measure import FOV_M
+
+    assert set(FOV_M) == set(challenges.challenge_ids())
+
+
 def test_committed_mini_fixtures_run_in_the_harness(tmp_path):
     from microscopy import config
 

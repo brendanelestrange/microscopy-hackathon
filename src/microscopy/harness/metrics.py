@@ -99,9 +99,19 @@ def summarize(rows: list[dict]) -> dict:
             entry["expected_score_per_challenge"] = {c: _nanmean([r.get("score_if_submitted") for r in v])
                                                      for c, v in per_ch.items()}
             entry["expected_total_score"] = float(np.nansum(list(entry["expected_score_per_challenge"].values())))
+            entry["signed_error_per_challenge"] = {c: signed_error(v) for c, v in per_ch.items()}
             entry["calibration"] = calibration(rs)
         out["modules"][mod] = entry
     return out
+
+
+def signed_error(rows: list[dict]) -> dict:
+    """(measured - true) / true over the rows with a known truth: n, mean, min, max. A mean far from 0 with a small
+    min-max range is a bias (e.g. the fake scene drawing features too wide), not noise."""
+    e = [float(r["rel_err"]) for r in rows if isinstance(r.get("rel_err"), (int, float)) and math.isfinite(r["rel_err"])]
+    if not e:
+        return {"n": 0, "mean": NAN, "min": NAN, "max": NAN}
+    return {"n": len(e), "mean": float(np.mean(e)), "min": min(e), "max": max(e)}
 
 
 def _nanmean(xs) -> float:
