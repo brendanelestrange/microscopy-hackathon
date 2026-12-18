@@ -16,6 +16,7 @@ the live identity checks (rim present, M1/M3 horizontal) are not exercised by th
 
 from __future__ import annotations
 
+import itertools
 import math
 from dataclasses import dataclass
 
@@ -139,32 +140,111 @@ def pad_frame(img: np.ndarray, pixel: float) -> dict:
             "strips": counts, "pixel": pixel, "D_coarse_px": sq.side}
 
 
-def outer_ring(img: np.ndarray, sq: Square, margin: int = 14) -> dict:
+# Ring search, all as fractions of the opening's side so one set serves every magnification.
+_RING_BANDS = 5  # bands across the pad per axis: the median edge survives two bands spoiled by blotches at the edge
+_RING_SPAN = 0.4  # bands cover +-0.4 side about the centre: stays clear of the corners, where the other axis's ring is
+_RING_NEAR = 0.03  # skip this much outside the opening: its edge has a dark shadow line 5-8 px wide at 650 px side
+_RING_FAR = 0.14  # ring width was 0.069-0.075 side on sandbox and scored frames; 2x that, and short of the halo
+#                   bands seen 0.13-0.5 side out on the scored 200 um frames (the 78 px "ring" picked there)
+_RING_REFINE = 6  # px either side of the coarse edge searched for the gradient peak (blur sigma was 2-4 px)
+_RING_SNR = 4.0  # ring step gradient over the MAD noise of the gradient outside. The largest of ~70 noise samples
+#                   reaches 2.5-3.6 (fake seeds 4, 7, 8, no ring); scored in-focus frames 5-22, sandbox 14-28
+_RING_LOPSIDED = 0.3  # the two ring widths of one axis must agree this well (sandbox 44 / 46 px)
+
+
+def _destreak(a: np.ndarray, lo: float, hi: float) -> np.ndarray:
+    """Subtract each row's offset, read from the columns outside [lo, hi]: live frames carry whole-row streaks."""
+    out = np.r_[0:max(int(lo), 8), min(int(hi), a.shape[1] - 8):a.shape[1]]
+    off = np.median(a[:, out], axis=1)
+    return a - off[:, None] + float(np.median(off))
+
+
+def _peak(g: np.ndarray, zone: np.ndarray, sign: int) -> float:
+    """Sub-pixel position of the strongest gradient of the given sign inside zone (parabola through three points)."""
+    k = int(zone[np.argmax(sign * g[zone])])
+    k = min(max(k, 1), len(g) - 2)
+    den = g[k - 1] - 2 * g[k] + g[k + 1]
+    return k + (0.5 * (g[k - 1] - g[k + 1]) / den if abs(den) > 1e-12 else 0.0)
+
+
+def _ring_axis(b: np.ndarray, c: float, c_perp: float, side: float, margin: float) -> dict:
+    """Opening and ring edges along axis 1 of b, through bands of rows about c_perp."""
+    n = b.shape[1]
+    half, w = side / 2, 0.25 * side
+    lz = np.arange(max(int(c - half - w), 3), int(c - half + w))
+    rz = np.arange(int(c + half - w), min(int(c + half + w), n - 3))
+    r0, r1 = max(int(c_perp - _RING_SPAN * side), 0), min(int(c_perp + _RING_SPAN * side), b.shape[0])
+    if len(lz) < 5 or len(rz) < 5 or r1 - r0 < 4 * _RING_BANDS:
+        return {"ok": False, "why": "pad not inside the frame"}
+    # Coarse edges from the SPREAD over the rows (90th - 10th percentile): the opening is mottled bright and dark,
+    # everything outside (ring, background, halo bands) is uniform along the edge. Levels do not work for this: on
+    # the scored frames the background was as bright as the opening's median and blotch edges beat the true edge.
+    lo_hi = np.percentile(b[r0:r1], (10, 90), axis=0)
+    sp = ndimage.gaussian_filter1d(lo_hi[1] - lo_hi[0], 2)
+    mid = slice(int(c - 0.6 * half), int(c + 0.6 * half))
+    thr = 0.5 * (float(np.median(np.r_[sp[3:lz[0] + 1], sp[rz[-1]:n - 3]])) + float(np.median(sp[mid])))
+    up, dn = lz[sp[lz] > thr], rz[sp[rz] > thr]
+    if len(up) == 0 or len(dn) == 0:
+        return {"ok": False, "why": "opening edges not found"}
+    ls, rs = [], []
+    cuts = np.linspace(r0, r1, _RING_BANDS + 1).astype(int)
+    for q0, q1 in itertools.pairwise(cuts):
+        # 90th percentile over the band: a column of the opening reads bright unless blotches cover 9/10 of the band
+        g = np.gradient(ndimage.gaussian_filter1d(np.percentile(b[q0:q1], 90, axis=0), 2))
+        for found, k, sign in ((ls, int(up[0]), 1), (rs, int(dn[-1]), -1)):
+            found.append(_peak(g, np.arange(max(k - _RING_REFINE, 1), min(k + _RING_REFINE + 1, n - 1)), sign))
+    l1, r1e = float(np.median(ls)), float(np.median(rs))
+    inner = r1e - l1
+    near, far = max(margin, _RING_NEAR * inner), _RING_FAR * inner
+    if l1 - far < 3 or r1e + far > n - 4:
+        return {"ok": False, "inner_px": inner, "edges_px": (l1, l1, r1e, r1e), "why": "ring does not fit in the frame"}
+    # the ring is uniform metal, so the median over all the rows gives the cleanest weak step
+    g = np.gradient(ndimage.gaussian_filter1d(np.median(b[r0:r1], axis=0), 2))
+    lo, hi = np.arange(int(l1 - far), int(l1 - near)), np.arange(int(r1e + near) + 1, int(r1e + far) + 1)
+    l2, r2 = _peak(g, lo, 1), _peak(g, hi, -1)
+    out = np.r_[g[3:lo[0]], g[hi[-1]:n - 3]]  # the mottled opening is not noise: judge the steps against the outside
+    if len(out) < 10:
+        return {"ok": False, "inner_px": inner, "why": "no room outside the ring"}
+    noise = 1.4826 * float(np.median(np.abs(out - np.median(out)))) + 1e-9
+    snr = (float(g[round(l2)] / noise), float(-g[round(r2)] / noise))
+    left, right = l1 - l2, r2 - r1e
+    ok = min(snr) >= _RING_SNR and abs(left - right) <= _RING_LOPSIDED * max(left, right)
+    return {"ok": bool(ok), "inner_px": inner, "outer_px": r2 - l2, "ring_px": (left, right), "snr": snr,
+            "edges_px": (l2, l1, r1e, r2), "band_spread_px": (float(np.ptp(ls)), float(np.ptp(rs))),
+            "why": "" if ok else "ring edges weak or lopsided"}
+
+
+def outer_ring(img: np.ndarray, sq: Square, margin: int = 6) -> dict:
     """The pad's metal continues under the passivation as a fainter ring around the bright opening.
 
-    Along x, through the pad's middle rows: the opening's edges, then the next step outward on each side.
+    Per axis (x always, y when the ring fits in the frame): the opening's edges from 5 bands (sub-pixel, median),
+    then the next step outward on each side within 0.03-0.14 side. margin: least gap in px outside the opening.
     Sandbox seed 1 (2026-12-17, two frames): opening 58.7 um, ring 66.9 um on both, ring 44 / 46 px left / right.
     """
     a = opm.as_float(img)
-    h = sq.side * 0.3
-    sm = ndimage.gaussian_filter1d(np.median(a[int(sq.cy - h):int(sq.cy + h), :], axis=0), 3)
-    g = np.gradient(sm)
-    n, half, w = len(sm), sq.side / 2, int(0.25 * sq.side)
-    lz = np.arange(max(int(sq.cx - half - w), 3), int(sq.cx - half + w))
-    rz = np.arange(int(sq.cx + half - w), min(int(sq.cx + half + w), n - 3))
-    if len(lz) < 5 or len(rz) < 5:
-        return {"ok": False, "why": "pad not inside the frame"}
-    l1, r1 = int(lz[np.argmax(g[lz])]), int(rz[np.argmin(g[rz])])
-    lo, hi = np.arange(3, l1 - margin), np.arange(r1 + margin, n - 3)
-    if len(lo) < 10 or len(hi) < 10:
-        return {"ok": False, "why": "no room outside the opening"}
-    l2, r2 = int(lo[np.argmax(g[lo])]), int(hi[np.argmin(g[hi])])
-    out = np.concatenate([g[lo], g[hi]])  # the mottled opening is not noise: judge the ring steps against the outside
-    noise = 1.4826 * float(np.median(np.abs(out - np.median(out)))) + 1e-9
-    left, right = l1 - l2, r2 - r1
-    ok = min(g[l2], -g[r2]) / noise >= 2.5 and abs(left - right) <= 0.3 * max(left, right)
-    return {"ok": bool(ok), "inner_px": r1 - l1, "outer_px": r2 - l2, "ring_px": (left, right),
-            "snr": (float(g[l2] / noise), float(-g[r2] / noise)), "why": "" if ok else "ring edges weak or lopsided"}
+    cx, cy, side = sq.cx, sq.cy, sq.side
+    x = y = {"ok": False, "why": "not tried"}
+    for _ in range(2):  # the second pass has the centre and side from the first; the start may be a coarse guess
+        span = side * (0.6 + _RING_FAR)  # streak offsets from the columns beyond the ring and a bit
+        b = _destreak(a, cx - span, cx + span)
+        x = _ring_axis(b, cx, cy, side, margin)
+        if "edges_px" in x:
+            cx, side = (x["edges_px"][1] + x["edges_px"][2]) / 2, x["inner_px"]
+        # y: the profile runs down the rows, so the streaks must go first or each one is an edge
+        y = _ring_axis(b.T, cy, cx, side, margin)
+        if "edges_px" in y:
+            cy = (y["edges_px"][1] + y["edges_px"][2]) / 2
+    good = [q for q in (x, y) if q["ok"]]
+    # a ring runs round the whole pad: an axis whose ring would fit in the frame but does not show vetoes the other
+    # (fake seed 8, no ring: noise passed on x alone)
+    fits = [q for q in (x, y) if "ring_px" in q]
+    if not good or len(good) < len(fits):
+        return {"ok": False, "why": f"x: {x['why']}; y: {y['why']}", "x": x, "y": y}
+    lr = [v for q in good for v in q["ring_px"]]
+    return {"ok": True, "inner_px": float(np.mean([q["inner_px"] for q in good])),
+            "outer_px": float(np.mean([q["outer_px"] for q in good])), "ring_px": (lr[0], lr[1]),
+            "snr": tuple(v for q in good for v in q["snr"]), "axes": "".join(k for k, q in (("x", x), ("y", y)) if q["ok"]),
+            "x": x, "y": y, "why": ""}
 
 
 def solve_pad(inst: Instrument) -> Result:
@@ -183,25 +263,53 @@ def solve_pad(inst: Instrument) -> Result:
                                                                           int(sq.cx + sq.side / 2)))
     m._centre_on_box(inst, box, ro, "centre the pad and zoom", also={"mag": 0.127 / hfw, "dwell": 1.5e-6})
     frames, rings = [], []
+
+    def ring_of(im: np.ndarray, r: dict) -> dict:
+        # Live 2026-12-17 the pad was mottled mostly dark and failed find_square at the zoomed view; it was centred
+        # by then, so the coarse size around the frame centre starts the edge search just as well.
+        # (Scored frame 00003: find_square returned a bright blotch instead, so the coarse start is also the retry.)
+        coarse = Square(im.shape[1] / 2, im.shape[0] / 2, D0 / m._pixel(r))
+        ring = outer_ring(im, find_square(im) or coarse)
+        if not ring["ok"]:
+            ring = outer_ring(im, coarse)
+        ring["pixel"] = m._pixel(r)
+        return ring
+
     for name in ("frame A", "frame B"):
         im, r = m._frame(inst, name)
         frames.append(pad_frame(im, m._pixel(r)))
-        # Live 2026-12-17 the pad was mottled mostly dark and failed find_square at the zoomed view; it was centred
-        # by then, so the coarse size around the frame centre starts the edge search just as well.
-        sq2 = find_square(im) or Square(im.shape[1] / 2, im.shape[0] / 2, D0 / m._pixel(r))
-        ring = outer_ring(im, sq2)
-        ring["pixel"] = m._pixel(r)
-        rings.append(ring)
-    ok_rings = [q for q in rings if q["ok"]]
-    if ok_rings:  # the brief: full side INCLUDING metal under the passivation, so the outer ring is the pad
-        outs = [q["outer_px"] * q["pixel"] for q in ok_rings]
-        inner = float(np.mean([q["inner_px"] * q["pixel"] for q in ok_rings]))
+        rings.append(ring_of(im, r))
+    tight = [q for q in rings if q["ok"]]
+    # both frames, and the same ring within 1 % (under the 1.5 % tolerance): a noise pick does not repeat (fake
+    # seeds 4 and 7 passed on one frame of the two, with outer sides 3-5 % apart)
+    repeats = len(tight) == 2 and abs(tight[0]["outer_px"] - tight[1]["outer_px"]) <= 0.01 * tight[0]["outer_px"]
+    if repeats:  # the brief: full side INCLUDING metal under the passivation, so the outer ring is the pad
+        # A ring shows (on x; at 1.6x the 768 px axis cuts its top and bottom on both saved runs). Widen to 2.1x the
+        # opening so it fits on y too: the ring's outer side is ~1.15x the opening (sandbox 1.139, scored 1.135) and
+        # the search reaches 0.14 side beyond the opening, which leaves ~70 px for a centring error (40 px seen live).
+        # Pads without a ring (the fake) never get here and keep their frames at 1.6x.
+        m._set(inst, "widen so the ring fits on both axes", mag=0.127 / max(2.1 * D0, 40e-6))
+        wide = []
+        for name in ("ring frame C", "ring frame D"):
+            im, r = m._frame(inst, name)
+            wide.append(ring_of(im, r))
+        rings += wide
+        both = [q for q in wide if q["x"]["ok"] and q["y"]["ok"]]
+        use = both or tight  # x and y on one frame when the wide view gave it, else x alone from the tight view
+        outs = [q["outer_px"] * q["pixel"] for q in use]
+        inner = float(np.mean([q["inner_px"] * q["pixel"] for q in use]))
         value = float(np.mean(outs))
+        t_val = float(np.mean([q["outer_px"] * q["pixel"] for q in tight]))
+        # 0.4 % = a quarter of the 1.5 % tolerance, between frames; x against y and wide against tight get half the
+        # tolerance because they share no edge pick (saved frames with both axes: x and y within 0.6 %)
         agree = len(outs) == 2 and abs(outs[0] - outs[1]) / value <= 0.004
-        return Result({"value": value}, 0.6 if agree else 0.4,
+        xy = bool(both) and all(abs(q["x"]["outer_px"] - q["y"]["outer_px"]) / q["outer_px"] <= 0.0075 for q in both)
+        views = abs(t_val - value) / value <= 0.0075
+        return Result({"value": value}, 0.6 if agree and xy and views else 0.4,
                       f"pad side at the OUTER edge of the metal ring under the passivation: {value * 1e6:.2f} um "
                       f"(bright opening {inner * 1e6:.2f} um); {len(outs)} frame(s)"
-                      f"{' agree' if agree else ''}. Edge choice follows the brief, not checked against truth.",
+                      f"{' agree' if agree else ''}, x and y {'agree' if xy else 'not both read or differ'}, "
+                      f"tight view {t_val * 1e6:.2f} um. Edge choice follows the brief, not checked against truth.",
                       debug={"rings": rings, "frames": frames})
     good = [f for f in frames if f.get("ok")]
     if not good:
