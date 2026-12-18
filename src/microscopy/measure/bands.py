@@ -85,6 +85,19 @@ def cladding_frame(img: np.ndarray, pixel: float) -> dict:
 
 
 def solve_cladding(inst: Instrument) -> Result:
+    """Live layout: two step heights from tilted views (cladding.py). The offline fake draws the two bands side by
+    side at no tilt: there the tilted wide view shows no window, and the flat two-band reading below runs."""
+    from microscopy.measure import cladding
+
+    m = _api()
+    tilted = cladding.solve_tilted(inst)
+    if tilted is not None:
+        return tilted
+    m._set(inst, "flat view", tilt=0.0, srot=0.0)
+    return _solve_cladding_flat(inst)
+
+
+def _solve_cladding_flat(inst: Instrument) -> Result:
     m = _api()
     g = m.Gates()
     tol = 0.04
