@@ -6,8 +6,61 @@ import numpy as np
 import pytest
 
 from microscopy import align, config, trace
-from microscopy.align.column import parabola_peak_offset, zero_of_distance_meter
+from microscopy.align.column import (
+    distance_meter_candidates,
+    fit_distance_meter,
+    gun_peak_offsets,
+    gun_width,
+    parabola_peak_offset,
+    zero_of_distance_meter,
+)
 from microscopy.instrument.fake import FakeInstrument, FakeTwinError
+
+REAL_GUN_WIDTHS = np.array([0.06, 0.06, 0.10, 0.10])  # fitted to every gun reading of the scored runs, 2026-12-17
+
+
+def real_gun(inst):
+    """Give the fake the gun meter of the real microscope (tilt and shift knobs have different widths)."""
+    def transmission():
+        e = inst.s.errors()
+        return math.exp(-sum(e[k] ** 2 / w for k, w in zip(("gtX", "gtY", "gsX", "gsY"), REAL_GUN_WIDTHS)))
+
+    inst.s.transmission = transmission
+
+
+def test_gun_offsets_from_one_step_per_knob_with_known_widths():
+    peak, here, step = np.array([-0.34, 0.08, 0.05, -0.32]), np.zeros(4), 0.15
+
+    def log_t(p):
+        return -float(np.sum((p - peak) ** 2 / REAL_GUN_WIDTHS))
+
+    plus = [log_t(here + step * np.eye(4)[i]) for i in range(4)]
+    assert gun_peak_offsets(log_t(here), np.array(plus), step, REAL_GUN_WIDTHS) == pytest.approx(peak - here)
+
+
+def test_gun_width_from_three_readings():
+    def f(x):
+        return -((x - 0.3) ** 2) / 0.06
+
+    assert gun_width(f(-0.15), f(0.0), f(0.15), 0.15) == pytest.approx(0.06)
+    assert gun_width(0.0, 1.0, 2.0, 0.15) is None  # no peak
+
+
+def test_three_meter_readings_give_the_target_among_two_answers():
+    target = np.array([0.32, -0.46])
+    pts = np.array([[0.0, 0.0], [0.2, 0.0], [0.0, 0.2]])
+    values = 30.0 * np.linalg.norm(pts - target, axis=1)
+    assert any(np.allclose(c, target) for c in distance_meter_candidates(pts, values))
+    assert fit_distance_meter(pts, values) == pytest.approx(target, abs=1e-6)  # the far answer wins
+
+
+@pytest.mark.parametrize("scale", [4.5, 30.0])
+def test_meter_fit_with_rounded_readings_lands_close(scale):
+    """The panel rounds to 0.1 px. With 4 readings the fit must land within a fraction of a pixel."""
+    target = np.array([-0.4, 0.46])
+    pts = np.array([[0.0, 0.0], [0.2, 0.0], [0.0, 0.2], [-0.3, 0.3]])
+    values = np.round(scale * np.linalg.norm(pts - target, axis=1), 1)
+    assert scale * np.linalg.norm(fit_distance_meter(pts, values) - target) < 0.15
 
 
 def test_parabola_finds_the_exact_peak():
@@ -48,8 +101,48 @@ def test_column_is_aligned_from_the_challenge_start(cid, seed):
     assert math.hypot(err["apX"], err["apY"]) < 0.03
     assert math.hypot(err["scX"], err["scY"]) < 0.05
     assert meters["gun_pct"] >= 95
-    assert inst.ledger.writes - writes <= 60  # a third of the run's budget
+    assert inst.ledger.writes - writes <= 15  # the fake's gun widths are not the real ones: 3 writes extra
     assert inst.ledger.touch_alarms == 0
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3, 4])
+def test_real_gun_takes_five_writes(seed):
+    inst = FakeInstrument.for_challenge("um-lens-diameter", seed=seed)
+    real_gun(inst)
+    align.align_column(inst)
+    gun_writes = [e for e in inst.ledger.events if e["kind"] == "set" and "gtX" in e]
+    assert len(gun_writes) == 5
+    assert inst.s.transmission() > 0.99
+    assert inst.ledger.writes <= 12
+
+
+def test_aperture_and_stig_centre_share_writes():
+    inst = FakeInstrument.for_challenge("um-asic-pad", seed=3)
+    align.align_column(inst)
+    meter_writes = [e for e in inst.ledger.events if e["kind"] == "set" and ("apX" in e or "scX" in e)]
+    assert all("apX" in e and "scX" in e for e in meter_writes[:2])  # the two probes move both
+
+
+def test_stig_meter_that_also_reads_the_aperture_is_still_aligned():
+    """If the stig-centre meter also depended on the aperture, sharing writes would mislead its fit: the
+    stig centre is then aligned again on its own."""
+    inst = FakeInstrument.for_challenge("um-asic-pad", seed=2)
+    raw = inst.s.readouts
+
+    def coupled():
+        ro = raw()
+        e = inst.s.errors()
+        swing = 6.0 * math.hypot(e["scX"] + e["apX"], e["scY"] + e["apY"])
+        ro["panel"] = {**ro["panel"], "scMeta": f"Image shift on stigmating ≈ {swing:.1f} px per modulation"}
+        return ro
+
+    inst.s.readouts = coupled
+    seen = len(trace.get().events)
+    meters = align.align_column(inst)
+    err = inst.s.errors()
+    assert math.hypot(err["apX"], err["apY"]) < 0.03
+    assert meters["stig_shift_px"] <= config.STIG_SHIFT_GOOD_ENOUGH_PX
+    assert any(e["action"] == "meter_alone" for e in trace.get().events[seen:])
 
 
 def test_already_aligned_column_is_left_alone():
@@ -79,7 +172,7 @@ def break_server(inst, first_bad_write, bad_writes, status=503):
     inst.s.set = flaky
 
 
-@pytest.mark.parametrize("write", [8, 11, 18])  # during the gun, aperture and stigmator-centre search
+@pytest.mark.parametrize("write", [3, 7, 9, 11])  # gun steps, gun width steps, meter probes, meter jump
 def test_recovers_from_an_outage(write):
     inst = FakeInstrument.for_challenge("um-asic-pad", seed=2)
     inst.retry_until_s = 0  # client gives up at once, so the error reaches align's own outage recovery
