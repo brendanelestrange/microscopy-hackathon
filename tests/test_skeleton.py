@@ -137,3 +137,16 @@ def test_cli_live_requires_both_flags():
         cli_main(["--challenge", "um-mems-width", "--live"])
     with pytest.raises(SystemExit):
         cli_main(["--challenge", "um-mems-width", "--i-mean-it"])
+
+
+def test_cli_exit_code_tells_a_failed_scored_attempt_apart():
+    from microscopy.orchestrator.__main__ import exit_code
+    from microscopy.types import Result
+
+    def res(**debug):
+        return Result({"value": 1.0}, 1.0, "", debug=debug)
+
+    assert exit_code(False, res()) == 0  # dry run: always 0
+    assert exit_code(True, res(submitted=True, server={"correct": True, "score": 900.0})) == 0
+    assert exit_code(True, res(submitted=True, server={"correct": False, "reason": "value out of tolerance"})) == 3
+    assert exit_code(True, res(submitted=False)) == 4  # declined at the prompt, or no valid answer

@@ -104,7 +104,10 @@ def test_other_runtime_errors_are_not_swallowed():
 def test_budget_stop_in_solve_answers_with_capped_confidence():
     cid = "um-mems-width"
     inst = FakeInstrument.for_challenge(cid, 1)
-    truth.go_to_target(inst, cid)  # not aligned: blur is high, so sharpen tunes
+    truth.go_to_target(inst, cid)
+    # 120 um out of focus, so the solver tunes (11 writes on this seed). Since the comb works at beam spot 3 the
+    # misaligned column alone no longer blurs the fingers enough to start the tuning.
+    inst.set(focus=float(inst.controls()["focus"]) + 120e-6)
     orig, n = inst.set, [0]
 
     def limited(**kw):

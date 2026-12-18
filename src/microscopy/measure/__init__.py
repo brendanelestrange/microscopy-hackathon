@@ -609,6 +609,17 @@ def _grating_frame(img: np.ndarray, pixel: float, min_px: float, max_px: float) 
             "pixel": pixel}
 
 
+def _edges_off(f: dict, tol: float) -> bool:
+    """True when a frame's edge period P1 and its Fourier period P2 differ by more than gate G8 allows (tol / 3).
+
+    The Fourier period is then the one to trust. Sandbox photonic seed 1 (2026-12-17, truth 928 nm, tolerance 1 %),
+    two runs whose 15 um views sat on different parts of the grating at the same sharpness (log peak power 38.56 and
+    38.57): where the view held the grating's weak end, P1 read 938, 910, 915 nm against P2 926, 927, 923 nm; on the
+    other view both read 925-929 nm. An edge fit needs every edge found; the spectral peak does not.
+    """
+    return abs(f["P2_px"] - f["P1_px"]) / f["P1_px"] > tol / 3
+
+
 def solve_grating_pitch(inst: Instrument) -> Result:
     g = Gates()
     hfw = FOV_M["um-pic-grating-pitch"]
@@ -622,6 +633,7 @@ def solve_grating_pitch(inst: Instrument) -> Result:
     img, ro, at_dwell = _upright_with(inst, img, ro, min_px, max_px, also={"dwell": MEASURE_DWELL})
     if not at_dwell:
         _set(inst, "measurement dwell", dwell=MEASURE_DWELL)
+    tol = 0.01
     frames = []
     for name in ("frame A", "frame B"):
         im, r = (img, ro) if at_dwell and name == "frame A" else _frame(inst, name)
@@ -633,19 +645,20 @@ def solve_grating_pitch(inst: Instrument) -> Result:
             return Result({}, 0.0, "no grating period found", debug={"frames": frames, "focus": foc})
         return Result({"value": float(np.mean(fb))}, 0.1, "Fourier period only (edges failed)",
                       debug={"frames": frames})
-    vals = [f["P1_px"] * f["pixel"] for f in good]
+    fourier = any(_edges_off(f, tol) for f in good)
+    vals = [f["P2_px" if fourier else "P1_px"] * f["pixel"] for f in good]
     value = float(np.mean(vals))
     f0 = good[0]
-    tol = 0.01
     g.check("G4 sampling", f0["P1_px"] >= 20 and f0["periods"] >= 8)
     g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4
             and len({f["m"] for f in good}) == 1)
     g.check("G7 precision", f0["se_px"] / f0["P1_px"] <= tol / 4)
-    g.check("G8 fourier", abs(f0["P2_px"] - f0["P1_px"]) / f0["P1_px"] <= tol / 3)
+    g.check("G8 fourier", not fourier)
     g.check("harmonic doubt", not f0["doubt"])
     g.check("chirp", f0["chirp"] <= 0.003)
     g.check("G9 plausible", 0.26e-6 <= value <= 3.1e-6)
-    why = (f"grating comb fit on {f0['n_edges']} edges, m={f0['m']} (anti-harmonic), {f0['periods']:.0f} periods; "
+    how = "Fourier period (the edge fit differs from it)" if fourier else "grating comb fit"
+    why = (f"{how} on {f0['n_edges']} edges, m={f0['m']} (anti-harmonic), {f0['periods']:.0f} periods; "
            f"gates failed: {g.failed() or 'none'}")
     return Result({"value": value}, g.confidence, why, debug={"frames": frames, "focus": foc, "gates": g.passed})
 
