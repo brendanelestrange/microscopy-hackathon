@@ -152,3 +152,62 @@ challenge and that key.
 3. Check the new `refocus` and the MEMS retune in that run-through: actions per call, time per call, result.
 4. Rework the solvers in section 4 against the recorded frames, one challenge at a time, with the replay tool.
 5. Only then spend scored attempts, in the order of section 5.
+
+## 8. Sandbox run-through, 2026-12-17 evening (branch `worktree-real-run-prep`)
+
+Scripted mode, operator key `SEMTWIN_KEY`, challenge start recreated, nothing scored. Every run: 50-117 s on our
+clock, 37-66 actions, no touch alarm (stage ends: align 17-27 s, locate 40-52 s). `refocus` is never called in
+scripted mode, so its new cap is still untested live.
+
+Seed 1, main @ a17f015 (all 16), then this branch (the four it changes):
+
+| Challenge | main | this branch | Reference | Tol. |
+|---|---|---|---|---|
+| um-lens-diameter | 436.9 um, conf 1.00 | same code | none (3 runs agree to 0.04 %) | 1 % |
+| um-pic-grating-pitch | 928.5 nm, conf 0.86 | same code | 928 nm (truth) | 1 % |
+| um-lens-pillar-diameter | 240.2 nm, conf 1.00 | same code | 236.6 nm (truth), +1.5 % | 3 % |
+| um-mems-pitch | 2.016 um, conf 0.17 | 17.443 um, conf 1.00 | 17.444 um (old main's finger edges) | 1 % |
+| um-mems-width | 3.543 um, conf 0.83 | 3.322 um, conf 1.00 | 3.319 um (truth) | 2 % |
+| um-mems-gap | 1.552 um, conf 0.86 | 1.673 um, conf 0.86 | 1.675 um (truth) | 3 % |
+| um-lens-period | 394.4 nm, conf 0.67 | 558.2 nm, conf 0.83 | 558.7 +- 0.5 nm (30 frames, two runs) | 1.5 % |
+| um-pic-grating-duty | no answer (no teeth resolved: focus not found at the 15 um view) | not worked on | 0.549 (truth) | 3 % |
+| um-asic-pad | no answer ("no square pad": the mottled pad fails the square test) | not worked on | none | 1.5 % |
+| um-asic-m1..m4-width | 9.14 um / 2.10 um / 9.02 um / 0.283 um, conf 0.10-0.67 | not worked on | none | 2-4 % |
+| um-tilt-height, um-pic-cladding | no answer | not worked on | none | 3-4 % |
+| um-pic-spiral-pitch | 8.31 um, conf 0.43 | not worked on | none | 2 % |
+
+Seeds 2 and 3, this branch (no truth; confidence and cross-checks only): lens diameter 401.3 / 311.6 um (conf 1.00);
+MEMS pitch 19.961 / 14.484 um (conf 1.00, and equal to the period the width and gap runs read); width 3.433 / 4.296 um
+(conf 1.00); gap 2.303 / 1.648 um (conf 0.86 / 1.00); lens period 449.6 / 659.4 nm (conf 0.67: one axis is weak, on
+seed 3 the two axes differ by 1.5 %); pillar 238.1 / 252.9 nm (conf 0.67 / 0.83, blur 8.0 / 3.7 px); grating pitch
+870.8 / 2369 nm (conf 0.71 / 0.57, seed 3 with 6 teeth in view).
+
+What was wrong, and what this branch changes:
+
+- **MEMS fingers charge at the challenge's beam spot 6.** Same fingers, same focus: spot 3 (2.7 pA) reads width 3.28 /
+  3.33 um on 8 frames in a row; spot 6 (14.4 pA) reads that for 2 frames, then 3.41, 3.50, 3.52 um; back at spot 3
+  it returns within 3 frames. The retune's extra frames at spot 6 are what made width and gap 7 % wrong.
+  `comb.solve_comb` now works at spot 3 from its first view (no extra action). Corrects section 4: the retune is
+  not at fault, the beam current is.
+- Sharp frames at spot 3: the rim-box fit's blur sits at its 0.2 px bound and its edges are about 20 nm inside the
+  steepest jump (width -1.3 %, gap +2.0 % against truth; jumps +-0.3 %, +-0.6 %). The jumps are the answer then.
+- **um-mems-pitch** fitted the texture of the comb's backbone bar. It now takes the comb period from the finger
+  reading (closure-checked); the edge fit is the fallback.
+- **um-lens-period** took a diagonal for the row: the focus ladder stops where one spectral peak is strongest, and
+  on an astigmatic frame that is a diagonal. `lattice.measure_lattice` now moves to the row peaks when both
+  half-diagonal points carry real peaks.
+
+Also seen, not changed: the pad frame is good (pad centred, bright opening about 54 um, faint metal ring out to about
+69 um), but which edge the organisers count is unknown and the sandbox cannot tell; `_texture_box` looks for vertical
+edges before the comb is turned upright, so it centres on the anchor bar, not the comb (the comb stayed in view on
+seeds 1-3).
+
+Fake harness, dev seeds, pass rate 1 before and after: measure um-mems-pitch 984 -> 961, gap 869 -> 861, width
+873 -> 872, lens period 971, pillar 882 unchanged; full pipeline pitch 783 -> 768, gap 682 -> 673, width 681 -> 659,
+lens period 759, pillar 634 unchanged. Real-frame replay (507 readings): good 33 -> 31, known wrong but accepted 1,
+known correct and accepted 12, correct but refused 5 (the two that left are noise frames of the scored lens-period
+run, now refused as implausible).
+
+Ready for a scored attempt, in this order, scripted mode: um-lens-diameter, um-mems-pitch, um-mems-width,
+um-mems-gap (right against truth or a second method on seed 1, confident on seeds 2-3); then um-pic-grating-pitch,
+um-lens-pillar-diameter, um-lens-period (right on seed 1, less confident on seeds 2-3). Not ready: the other nine.

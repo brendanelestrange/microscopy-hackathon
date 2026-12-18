@@ -126,12 +126,16 @@ def measure_lattice(img: np.ndarray, min_px: float, max_px: float) -> Lattice | 
     step = 1.0 / PAD
     k1r = _refine(a, k1, step)
     k2r = _refine(a, k2, step)
-    ortho = abs(math.degrees(math.atan2(k1r[0] * k2r[1] - k1r[1] * k2r[0], k1r @ k2r))) - 90
     bg = float(np.median(p[band]))
 
     def snr_at(k):
         return _dft_power(a, k[0], k[1]) / max(bg, 1e-30)
 
+    rows = _row_basis(a, k1r, k2r, step, snr_at)
+    if rows is not None:
+        k1r, k2r = rows
+        notes.append("strongest peaks were the diagonals; basis moved to the row peaks at half their sum and difference")
+    ortho = abs(math.degrees(math.atan2(k1r[0] * k2r[1] - k1r[1] * k2r[0], k1r @ k2r))) - 90
     diag_ok = snr_at(k1r + k2r) >= 3 or snr_at(k1r - k2r) >= 3
     sub = any(snr_at(v) >= 4 for v in (k1r / 2, k2r / 2, (k1r + k2r) / 2, (k1r - k2r) / 2))
     # the basis vector closest to image x is the fast axis
@@ -144,6 +148,43 @@ def measure_lattice(img: np.ndarray, min_px: float, max_px: float) -> Lattice | 
     lat.comb_x = _projection_comb(img, kx)
     lat.comb_y = _projection_comb(img, ky)
     return lat
+
+
+REBASE_SNR = 12.0  # both half-diagonal peaks must reach this (see _row_basis)
+REBASE_REL = 1e-3  # and this share of the strongest peak's power
+REBASE_LEN = 0.03  # and sit this close to |k| / sqrt(2)
+
+
+def _row_basis(a: np.ndarray, k1: np.ndarray, k2: np.ndarray, step: float, snr_at) -> tuple[np.ndarray, np.ndarray] | None:
+    """The row basis (k1 +- k2) / 2 when k1, k2 turn out to be the lattice's diagonals, else None.
+
+    An astigmatic frame near one line focus keeps one diagonal (1,1) peak and blurs the row peaks (1,0), (0,1) to a
+    few per cent of it, below the 10 % bar of the basis family; the period then reads a / sqrt(2). Sandbox metalens
+    seed 1 (2026-12-17, two runs, 15 um and 8 um views): 5 frames read 394-395 nm this way against 558.7 +- 0.5 nm on
+    26 others, and the scripted um-lens-period answered 394.3 nm because its focus ladder stops where one spectral
+    peak is strongest. A lattice has no power at half the sum of two basis vectors, so real peaks at both
+    (k1 + k2) / 2 and (k1 - k2) / 2, of length |k| / sqrt(2), mean k1, k2 are not the basis. Those 5 frames: SNR
+    14-5787 on both, 0.7-3.2 % of the diagonal's power, lengths within 2.5 %. The 38 right-basis frames: below 12 on
+    one of the two, except four sharp 8 um frames where both basis peaks pass SNR 1e5 and their window leakage reads
+    17-65 at the half points: 0.01 % of the peak. Hence the relative bar, set between the two groups.
+
+    The row peaks are weak there (their own refined periods scatter by 1 %), so the returned vectors take only
+    their direction from them and their length from the strong diagonal: |k| / sqrt(2), exact for a square lattice
+    (394.7-395.0 nm x sqrt(2) = 558.2-558.6 nm on those frames).
+    """
+    want = float(np.hypot(*k1)) / math.sqrt(2)
+    floor = max(REBASE_SNR, REBASE_REL * max(snr_at(k1), snr_at(k2)))
+    out = []
+    for c in ((k1 + k2) / 2, (k1 - k2) / 2):
+        cr = _refine(a, c, step)
+        n = float(np.hypot(*cr))
+        if snr_at(cr) < floor or abs(n / want - 1) > REBASE_LEN:
+            return None
+        cr = cr * (want / n)
+        if cr[0] < 0 or (cr[0] == 0 and cr[1] < 0):
+            cr = -cr
+        out.append(cr)
+    return out[0], out[1]
 
 
 def _projection_comb(img: np.ndarray, k: np.ndarray) -> float:

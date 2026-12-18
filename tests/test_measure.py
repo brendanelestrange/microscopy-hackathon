@@ -191,3 +191,23 @@ def test_measure_feature_one_frame_at_the_solver_view(cid):
     m = measure.measure_feature(img, ro, spec)
     assert abs(m.value / truth.target(inst, cid)["value"] - 1) < spec.tolerance
     assert set(m.to_dict()) >= {"value", "value_px", "n_samples", "spread", "method", "details"}
+
+
+def test_lattice_rows_when_astigmatism_leaves_one_diagonal():
+    """Blur along one diagonal leaves the (1,-1) peak strongest; the period must still be the row spacing.
+
+    Sandbox metalens seed 1 read 394 nm (a / sqrt(2)) for 558.7 nm on such frames; this scene read 26.8 px for 38.
+    """
+    from scipy import ndimage
+
+    a = 38.0
+    y, x = np.mgrid[0:768, 0:1024].astype(float)
+    dots = (np.hypot((x + 7.3) % a - a / 2, (y + 3.1) % a - a / 2) < 0.215 * a).astype(float)
+    turned = ndimage.gaussian_filter(ndimage.rotate(dots, 45, reshape=True, order=1, mode="reflect"), (1.2, 16.0))
+    back = ndimage.rotate(turned, -45, reshape=True, order=1, mode="reflect")
+    r0, c0 = (back.shape[0] - 768) // 2, (back.shape[1] - 1024) // 2
+    img = 20000 + 15000 * back[r0:r0 + 768, c0:c0 + 1024] + np.random.default_rng(0).normal(0, 1500, (768, 1024))
+    lat = lattice.measure_lattice(img.astype(np.uint16), 5, 96)
+    assert lat is not None
+    assert abs(lat.a_x / a - 1) < 0.005 and abs(lat.a_y / a - 1) < 0.005
+    assert any("diagonals" in n for n in lat.notes)
