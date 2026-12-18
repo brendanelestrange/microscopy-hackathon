@@ -59,6 +59,7 @@ MAX_MEASURE_STAGES = 3
 # Live: 6 runs asked for a second refocus; none got a right answer after it. Of the 3 that ran, um-pic-grating-pitch
 # (137 s) and um-lens-period (143 s) used up the 180 actions and never submitted, and um-tilt-height's (215 s) returned
 # the first one's settings (focus 9.084 vs 9.076 mm, stigY 0.332 vs 0.322). Refocus was 48 % of all tool time.
+AUTO_PROPOSE_MIN_CONFIDENCE = 0.5  # see Tools.auto_propose
 MAX_REFOCUS = 1
 SETTABLE = {"focus", "stigX", "stigY", "mag", "srot", "rot", "tilt", "res", "dwell", "contrast", "brightness",
             "gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY", "spot", "detector"}
@@ -232,6 +233,10 @@ class Tools:
             return False
         top, tol = c[0], self.spec.tolerance
         conf = max(x["confidence"] for x in c if _agree(x["value"], top["value"], tol))  # the agreeing stage's gates
+        # Scored 2026-12-17: um-asic-m2-width went out at confidence 0.20 "agreeing with another reading" and was wrong;
+        # the lowest auto-accepted reading that was right had 0.57 (um-pic-grating-duty). Below 0.5 Claude gets the turn.
+        if conf < AUTO_PROPOSE_MIN_CONFIDENCE:
+            return False
         self.proposal = {"value": float(top["value"]), "confidence": float(min(max(conf, 0.0), 1.0)),
                          "why": f"accepted without an LLM turn: {top['source']}"
                                 + (" agrees with another reading" if top["tier"] == 1 else ", every gate passed"),
