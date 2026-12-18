@@ -119,3 +119,9 @@ TOOL_WRITES = {"refocus": 30, "run_stage/align": 30, "run_stage/locate": 20, "ru
 # upper bounds. refocus: 30 actions at the slowest rate seen (um-pic-cladding, 374 s for 71 actions = 5.3 s each).
 TOOL_SECONDS = {"refocus": 160, "run_stage/align": 70, "run_stage/locate": 75, "run_stage/measure": 110,
                 "autofocus": 35, "align_column": 50}
+
+# ---- warm start from an earlier run (recorded.py) -------------------------
+# Set the column knobs and focus recorded in an earlier run of the same challenge in one write, check the meters,
+# and fall back to the normal pipeline if they are off. Off until the team agrees it is within the rules and one
+# run on a second key has shown that the settings carry over.
+USE_RECORDED_SETTINGS = False
