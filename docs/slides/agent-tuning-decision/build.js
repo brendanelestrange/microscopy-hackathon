@@ -32,7 +32,8 @@ const MONO = "Courier New"; // literal tool calls and their output only
   pres.title = "Watching the agent make a tuning call";
   pres.theme = { headFontFace: THEME.headFontFace, bodyFontFace: THEME.bodyFontFace };
   const C = pres.SchemeColor;
-  const FOOT = "Offline replay on the fake microscope, um-pic-grating-pitch, seed 1. Nothing was submitted.";
+  const FOOT = "Offline runs on the fake microscope, um-pic-grating-pitch. Nothing was submitted.";
+  const FOOT1 = "Offline replay on the fake microscope, um-pic-grating-pitch, seed 1. Nothing was submitted.";
 
   pres.defineSlideMaster({
     title: "Title",
@@ -70,7 +71,7 @@ const MONO = "Courier New"; // literal tool calls and their output only
     altText: "SEM frame of the grating after refocus: sharp vertical teeth" });
   txt(s, "Before: 15 µm field, focus 11.203 mm", { x: 7.45, y: 4.01, w: 2.55, h: 0.5, fontSize: 12, color: C.text2 });
   txt(s, "After refocus: focus 11.181 mm", { x: 10.18, y: 4.01, w: 2.55, h: 0.5, fontSize: 12, color: C.text2 });
-  txt(s, FOOT, { x: 0.6, y: 6.7, w: 10, h: 0.3, fontSize: 12, color: C.text2 });
+  txt(s, FOOT1, { x: 0.6, y: 6.7, w: 10, h: 0.3, fontSize: 12, color: C.text2 });
   s.addNotes("Every tool call and number in this deck is real output of the agent's tool layer (orchestrator/agent.py, "
     + "class Tools) on the offline fake microscope, so the true pitch is known exactly. The language model was not in "
     + "the loop for this replay: the deck shows the tool results Claude sees and the tool rule that points to refocus.");
@@ -256,6 +257,46 @@ const MONO = "Courier New"; // literal tool calls and their output only
   s.addNotes("These limits live in orchestrator/agent.py (MAX_REFOCUS, MAX_REJECTED_IN_A_ROW, the accepted-value rule in "
     + "propose_submit) and config.TOOL_WRITES. Each is commented in the code with the live trace that motivated it "
     + "(2026-12-17 scored runs; the averaged-readings case was um-lens-pillar-diameter).");
+
+  // ---------------- 7-9. Dashboard screenshots ----------------
+  // Screenshots of src/microscopy/dashboard/app.py (1440 x 900 px window, 2x): one "Test on 4 samples" batch of
+  // um-pic-grating-pitch, seeds 1-4, fake microscope, fixed script, started from the dashboard's own sidebar.
+  pres.addSection({ title: "The dashboard" });
+  const DASH_NOTE = "Dashboard: uv run streamlit run src/microscopy/dashboard/app.py. The runs shown are one "
+    + "'Test on 4 samples' batch started from its sidebar: um-pic-grating-pitch, seeds 1 to 4, fake microscope, fixed "
+    + "script (not the AI agent), all dry runs.";
+  const shot = (title, file, alt, paras, notes) => {
+    const d = pres.addSlide({ masterName: "Content", sectionTitle: "The dashboard" });
+    d.addText(title, { placeholder: "title" });
+    d.addImage({ path: `${A}/${file}`, x: 0.6, y: 1.45, w: 8.64, h: 5.4, altText: alt, objectName: `shot-${file}` });
+    d.addShape(pres.shapes.RECTANGLE, { x: 0.6, y: 1.45, w: 8.64, h: 5.4, fill: { type: "none" },
+      line: { color: "D9D9D9", width: 0.75 }, objectName: `shot-frame-${file}` });
+    txt(d, paras.map((t, i) => ({ text: t, options: { breakLine: i < paras.length - 1, paraSpaceAfter: 10 } })),
+      { x: 9.6, y: 1.45, w: 3.13, h: 5.4, fontSize: 15, color: C.text1, objectName: `shot-text-${file}` });
+    d.addNotes(DASH_NOTE + " " + notes);
+  };
+  shot("The dashboard shows each run in plain words", "dash-run-top.png",
+    "Dashboard Run view: sidebar to start a dry run, the challenge brief, the stage bar and the answer 667.6\u00A0nm",
+    ["The sidebar picks what to measure, the sample (seed), the microscope and who drives, then starts a dry run.",
+      "The page cannot start a scored challenge or submit an answer.",
+      "Here: um-pic-grating-pitch, seed 1, fixed script. The answer is 667.6\u00A0nm."],
+    "The Run view opens with the challenge in plain words and the tolerance, then the stage bar and the one large "
+    + "number on the page, the answer.");
+  shot("Every step says what it did, with its confidence", "dash-run-steps.png",
+    "Dashboard Run view: the 15 µm micrograph of the grating with a 2 µm scale bar, and the list of steps",
+    ["The micrograph has a scale bar from the logged magnification. The caption gives the field of view, "
+      + "magnification and focus.",
+      "Steps so far lists each module's message once, with the time and confidence."],
+    "The scale bar and caption are computed from the trace (data.field_of_view, data.scale_bar).");
+  shot("History compares the same measurement across samples", "dash-history.png",
+    "Dashboard History view: a 4-sample test of um-pic-grating-pitch and the table of all runs",
+    ["Test on 4 samples ran seeds 1 to 4. Each seed is a different sample, so the answers differ: 667.6, 559.9, "
+      + "648.3 and 684.4\u00A0nm.",
+      "The error columns stay empty until the trace records the true value.",
+      "Checked by hand against the fake microscope: all four are within 0.02\u00A0%, against a 1\u00A0% tolerance."],
+    "Errors against the fake microscope's true values, computed outside the dashboard: seed 1 +0.002\u00A0%, seed 2 "
+    + "-0.004\u00A0%, seed 3 -0.016\u00A0%, seed 4 under 0.001\u00A0%. The orchestrator does not write the truth into the trace yet, which "
+    + "is why the dashboard says the answers cannot be checked.");
 
   await pres.writeFile({ fileName: OUT });
   await applyTheme(OUT, THEME);

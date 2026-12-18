@@ -1,6 +1,7 @@
 # Deck: the agent makes a tuning decision
 
-`../agent-tuning-decision.pptx` (6 slides, auto-playing entrance animations, animated GIF on slide 4).
+`../agent-tuning-decision.pptx` (9 slides, auto-playing entrance animations on slides 2 to 5, animated GIF on slide 4,
+dashboard screenshots on slides 7 to 9).
 
 Story: on the offline fake microscope (`um-pic-grating-pitch`, seed 1) the 15 um measuring view is left defocused
 and astigmatic; `measure_feature` returns `good=false` (comb fit failed); the agent's choice is `refocus`; the tool
@@ -25,3 +26,11 @@ Rebuild (OUT is any scratch folder):
     python animate.py OUT/raw.pptx agent-tuning-decision.pptx         # adds the PowerPoint animations
 
 `build.js` uses `scripts/apply_theme.js` from the Claude pptx skill to write the theme colours.
+
+Dashboard screenshots (slides 7 to 9): start the dashboard on port 8599
+(`uv run streamlit run src/microscopy/dashboard/app.py --server.headless true --server.port 8599`), then
+`node dashboard_batch.js OUT` presses "Test on 4 samples" for um-pic-grating-pitch (seeds 1 to 4, fake, fixed script)
+and `node dashboard_shots.js OUT <run dir of seed 1>` saves `run-top.png`, `run-steps.png` and `history.png`; copy
+them into the assets folder as `dash-run-top.png`, `dash-run-steps.png` and `dash-history.png`. The 4 answers were
+checked by hand against the fake microscope's true values (all within 0.02 %); the dashboard cannot show that yet
+because the trace does not record the truth.
