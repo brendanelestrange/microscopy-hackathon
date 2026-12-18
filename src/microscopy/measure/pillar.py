@@ -97,8 +97,8 @@ def solve_pillar(inst: Instrument) -> Result:
     pix = hfw / 1024
     min_px, max_px = max(0.135e-6 / pix, 5.0), 1.4e-6 / pix
     m._set(inst, "15 um view", mag=0.127 / hfw, res=m.RES, dwell=m.FOCUS_DWELL)
-    foc = m.lattice_focus(inst, min_px, max_px)
-    img, ro = m._frame(inst, "lattice frame")
+    foc, last = m.lattice_focus_frame(inst, min_px, max_px)
+    img, ro = last or m._frame(inst, "lattice frame")  # the focus step's last frame, if taken at the focus it left
     def tune15(im, px):
         # At 15 um a pillar is only ~15-30 px across and its edge often does not fit; then the blur is unknown, so
         # sigma reads inf and sharpen tunes. The parabola uses the lattice harmonic cost, which needs no edge.

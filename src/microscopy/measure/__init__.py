@@ -54,8 +54,32 @@ MEASURE_DWELL = 1.5e-6
 
 # ---- instrument helpers -------------------------------------------------------------------------------------------
 
+class _Known:
+    """Control values known during one solve(): one GET /controls, then what every set reported as applied.
+
+    WHY: the solvers read the controls before each stage move, focus step and tune (0-9 reads per run on the fake,
+    full pipeline; ~0.3 s each live), although every value they read was set by this solve or unchanged since the
+    first read. Nothing else writes to the instrument while solve() runs.
+    """
+
+    def __init__(self) -> None:
+        self.values: dict = {}
+        self.full = False  # values holds a complete GET /controls (plus later sets)
+
+
+_KNOWN: dict[int, _Known] = {}  # id(inst) -> known controls, only while solve() runs on that instrument
+
+
 def _set(inst: Instrument, what: str, **values) -> None:
-    keep_trying(lambda: inst.set(**values), what)
+    out = keep_trying(lambda: inst.set(**values), what)
+    known = _KNOWN.get(id(inst))
+    if known is None:
+        return
+    applied = out.get("applied") if isinstance(out, dict) else None
+    if isinstance(applied, dict) and all(k in applied for k in values):
+        known.values.update(applied)  # the server's values: clamped to each control's range
+    else:  # unexpected reply: forget what we knew, so the next read goes to the instrument
+        known.values, known.full = {}, False
 
 
 def _frame(inst: Instrument, what: str = "frame") -> tuple[np.ndarray, dict]:
@@ -63,7 +87,20 @@ def _frame(inst: Instrument, what: str = "frame") -> tuple[np.ndarray, dict]:
 
 
 def _controls(inst: Instrument) -> dict:
-    return keep_trying(inst.controls, "reading controls")
+    known = _KNOWN.get(id(inst))
+    if known is None:
+        return keep_trying(inst.controls, "reading controls")
+    if not known.full:
+        known.values, known.full = dict(keep_trying(inst.controls, "reading controls")), True
+    return dict(known.values)
+
+
+def _control(inst: Instrument, key: str):
+    """One control's value: known from this solve's sets or its one read, else read from the instrument."""
+    known = _KNOWN.get(id(inst))
+    if known is not None and key in known.values:
+        return known.values[key]
+    return _controls(inst)[key]
 
 
 def _pixel(ro: dict) -> float:
@@ -79,18 +116,27 @@ def _pixel(ro: dict) -> float:
 
 def _upright(inst: Instrument, img: np.ndarray, ro: dict, min_px: float, max_px: float) -> tuple[np.ndarray, dict]:
     """Make straight lines run up and down with srot, checking the sign on the next frame (strategy G2)."""
+    return _upright_with(inst, img, ro, min_px, max_px)[:2]
+
+
+def _upright_with(inst: Instrument, img: np.ndarray, ro: dict, min_px: float, max_px: float,
+                  also: dict | None = None) -> tuple[np.ndarray, dict, bool]:
+    """_upright; if it turns the scan, the controls in `also` ride on that write (one write, not two).
+
+    Returns (frame, readouts, applied): applied = `also` is set and the frame was taken with it. Not applied (no turn
+    needed): the caller still has to set `also`."""
     phi, snr = opm.line_angle(img, min_px, max_px)
     if snr < 8 or abs(phi) < math.radians(3):
-        return img, ro
+        return img, ro, not also
     s0 = float(_controls(inst).get("srot", 0.0))
-    _set(inst, "turning the lines upright", srot=s0 - phi)
+    _set(inst, "turning the lines upright", srot=s0 - phi, **(also or {}))
     img2, ro2 = _frame(inst, "orientation check")
     phi2, _ = opm.line_angle(img2, min_px, max_px)
     if abs(phi2) > abs(phi):  # wrong sign: rotate the other way
         _set(inst, "turning the lines upright (other sign)", srot=s0 + phi)
         img2, ro2 = _frame(inst, "orientation check")
     trace.emit("measure", "upright", params={"phi_deg": math.degrees(phi), "after_deg": math.degrees(phi2)})
-    return img2, ro2
+    return img2, ro2, True
 
 
 @dataclass
@@ -135,21 +181,38 @@ def focus_ladder(inst: Instrument, min_px: float, max_px: float, step: float = 2
     (snr >= strong_snr), the 4-frame bracket is skipped. A period is the position of a spectral peak, which blur
     does not move, so the bracket's ~12 s (2.4 % of the score) buys nothing once the peak is clearly measurable.
     """
-    f_start = float(_controls(inst)["focus"])
+    return focus_ladder_frame(inst, min_px, max_px, step, strong_snr, max_out, first)[0]
+
+
+def focus_ladder_frame(inst: Instrument, min_px: float, max_px: float, step: float = 25e-6,
+                       strong_snr: float = 200.0, max_out: int = 5, first: tuple[float, float] | None = None,
+                       then: dict | None = None) -> tuple[dict, tuple[np.ndarray, dict] | None]:
+    """focus_ladder, plus (1) the controls in `then` ride on its last write (the focus at the vertex, or a write of
+    their own if the focus does not change), and (2) its last frame, if that was taken at the final focus and nothing
+    was set after it (else None): the caller's next frame at these settings would be a repeat of it."""
+    f_start = float(_control(inst, "focus"))
     seen: dict[float, tuple[float, float]] = {}
     cur = [f_start]
+    last: list = [None, None]  # focus of the last frame taken here, (frame, readouts)
 
-    def go(fz: float, what: str) -> None:
-        if fz != cur[0]:
-            _set(inst, what, focus=fz)
+    def go(fz: float, what: str, extra: dict | None = None) -> None:
+        if fz != cur[0] or extra:
+            _set(inst, what, **({"focus": fz} if fz != cur[0] else {}), **(extra or {}))
             cur[0] = fz
+            if extra:
+                last[0] = None
 
     def read(fz: float) -> tuple[float, float]:
         if fz not in seen:
             go(fz, "focus step")
-            img, _ = _frame(inst, "focus frame")
+            img, ro = _frame(inst, "focus frame")
             seen[fz] = _peak_power(img, min_px, max_px)
+            last[0], last[1] = fz, (img, ro)
         return seen[fz]
+
+    def done(fz: float, what: str, out: dict):
+        go(fz, what, then)
+        return out, (last[1] if last[0] == fz else None)
 
     if first is not None:  # the caller already read the peak at the current focus
         seen[f_start] = first
@@ -165,11 +228,10 @@ def focus_ladder(inst: Instrument, min_px: float, max_px: float, step: float = 2
             if f0 is not None:
                 break
     if f0 is None:
-        go(f_start, "focus back to start")
-        return {"focus": f_start, "frames": len(seen), "found": False}
+        return done(f_start, "focus back to start", {"focus": f_start, "frames": len(seen), "found": False})
     if seen[f0][1] >= strong_snr:
-        go(f0, "focus")
-        return {"focus": f0, "frames": len(seen), "found": True, "bracket": False, "snr": seen[f0][1]}
+        return done(f0, "focus", {"focus": f0, "frames": len(seen), "found": True, "bracket": False,
+                                  "snr": seen[f0][1]})
     for d in (-step, -step / 2, step / 2, step):
         read(f0 + d)
     best = f0
@@ -189,8 +251,7 @@ def focus_ladder(inst: Instrument, min_px: float, max_px: float, step: float = 2
             break
         read(z.max() + step if vert > z.max() else z.min() - step)
         best = float(z[int(np.argmax(y))])
-    go(best, "focus at vertex")
-    return {"focus": best, "frames": len(seen), "found": True, "bracket": True}
+    return done(best, "focus at vertex", {"focus": best, "frames": len(seen), "found": True, "bracket": True})
 
 
 def _edge_strength(img: np.ndarray, smooth_px: float = 6.0) -> float:
@@ -207,9 +268,12 @@ def _edge_strength(img: np.ndarray, smooth_px: float = 6.0) -> float:
     return float(np.mean(top) - np.median(g))
 
 
-def _hill_focus(inst: Instrument, step: float, max_steps: int) -> tuple[float, int]:
-    """Step focus in the improving direction until the edge strength drops, then a parabola through the top three."""
-    f0 = float(_controls(inst)["focus"])
+def _hill_focus(inst: Instrument, step: float, max_steps: int, then: dict | None = None) -> tuple[float, int]:
+    """Step focus in the improving direction until the edge strength drops, then a parabola through the top three.
+
+    The first frame is taken at the current focus (no write), then one step up. `then`: controls that ride on the
+    last write (the focus at the peak), e.g. the caller's next view."""
+    f0 = float(_control(inst, "focus"))
     seen: dict[float, float] = {}
     cur = [f0]
 
@@ -222,7 +286,8 @@ def _hill_focus(inst: Instrument, step: float, max_steps: int) -> tuple[float, i
             seen[fz] = math.log(max(_edge_strength(img), 1e-12))
         return seen[fz]
 
-    d = step if score(f0 + step) > score(f0) else -step
+    s0 = score(f0)  # here first: it needs no write (scored after f0 + step, it cost one to come back)
+    d = step if score(f0 + step) > s0 else -step
     f = f0
     for _ in range(max_steps):
         if score(f + d) <= score(f):
@@ -235,20 +300,21 @@ def _hill_focus(inst: Instrument, step: float, max_steps: int) -> tuple[float, i
         den = y[0] - 2 * y[1] + y[2]
         if den < 0:
             best = float(best + 0.5 * step * (y[0] - y[2]) / den)
-    if best != cur[0]:
-        _set(inst, "coarse focus", focus=best)
+    if best != cur[0] or then:
+        _set(inst, "coarse focus", **({"focus": best} if best != cur[0] else {}), **(then or {}))
     return best, len(seen)
 
 
-def coarse_focus(inst: Instrument, hfw: float = 60e-6, step: float = 150e-6) -> dict:
+def coarse_focus(inst: Instrument, hfw: float = 60e-6, step: float = 150e-6, then: dict | None = None) -> dict:
     """Focus coarse enough for the 15 um spectral ladder to see the lattice: 60 um view, 150 um steps, parabola.
 
     After align + locate the fake's focus was 18-538 um off for lens-period (dev seeds), which blurs a 0.5 um
     lattice to nothing at 15 um; the ladder there (+-125 um reach) then locked onto noise at twice the period.
+    `then`: controls set together with the final focus (the caller's next view).
     """
     _set(inst, "coarse focus view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
-    start = float(_controls(inst)["focus"])
-    f, n = _hill_focus(inst, step, 8)
+    start = float(_control(inst, "focus"))
+    f, n = _hill_focus(inst, step, 8, then)
     out = {"start": start, "focus": f, "frames": n}
     trace.emit("measure", "coarse_focus", params=out)
     return out
@@ -312,18 +378,23 @@ def _texture_box(img: np.ndarray) -> tuple[slice, slice] | None:
     return sl[0], sl[1]
 
 
-def _centre_on_box(inst: Instrument, box: tuple[slice, slice], ro: dict, what: str, dead_frac: float = 0.1) -> bool:
-    """Move the stage so the box centre sits at the frame centre (srot = rot = tilt = 0 only)."""
+def _centre_on_box(inst: Instrument, box: tuple[slice, slice], ro: dict, what: str, dead_frac: float = 0.1,
+                   also: dict | None = None) -> bool:
+    """Move the stage so the box centre sits at the frame centre (srot = rot = tilt = 0 only); True if it moved.
+
+    also: controls to set as well, moved or not, in the same write as the stage (the zoom that follows a centring:
+    one write instead of two)."""
     ctl = _controls(inst)
-    if not all(abs(float(ctl.get(k, 0.0))) < 1e-6 for k in ("srot", "rot", "tilt")):
-        return False
+    moved = all(abs(float(ctl.get(k, 0.0))) < 1e-6 for k in ("srot", "rot", "tilt"))
     p = _pixel(ro)
     u = (box[1].start + box[1].stop) / 2
     v = (box[0].start + box[0].stop) / 2
-    if abs(u - 511.5) <= dead_frac * 1024 and abs(v - 383.5) <= dead_frac * 768:
-        return False
-    _set(inst, what, stageX=float(ctl["stageX"]) - (u - 511.5) * p, stageY=float(ctl["stageY"]) - (v - 383.5) * p)
-    return True
+    moved = moved and not (abs(u - 511.5) <= dead_frac * 1024 and abs(v - 383.5) <= dead_frac * 768)
+    stage = {"stageX": float(ctl["stageX"]) - (u - 511.5) * p,
+             "stageY": float(ctl["stageY"]) - (v - 383.5) * p} if moved else {}
+    if stage or also:
+        _set(inst, what, **stage, **(also or {}))
+    return moved
 
 
 def _mems_pitch_frame(img: np.ndarray, pixel: float) -> dict:
@@ -470,13 +541,15 @@ def solve_grating_pitch(inst: Instrument) -> Result:
     pix = hfw / 1024
     min_px, max_px = 0.26e-6 / pix, 3.1e-6 / pix  # strategy: period 0.26-3.1 um
     min_px = max(min_px, 6.0)
-    foc = focus_ladder(inst, min_px, max_px)
-    img, ro = _frame(inst, "upright check")
-    img, ro = _upright(inst, img, ro, min_px, max_px)
-    _set(inst, "measurement dwell", dwell=MEASURE_DWELL)
+    foc, last = focus_ladder_frame(inst, min_px, max_px)
+    img, ro = last or _frame(inst, "upright check")  # the ladder's last frame, if taken at the focus it left
+    # The measurement dwell rides on the scan-rotation write if there is one; that frame is then frame A.
+    img, ro, at_dwell = _upright_with(inst, img, ro, min_px, max_px, also={"dwell": MEASURE_DWELL})
+    if not at_dwell:
+        _set(inst, "measurement dwell", dwell=MEASURE_DWELL)
     frames = []
     for name in ("frame A", "frame B"):
-        im, r = _frame(inst, name)
+        im, r = (img, ro) if at_dwell and name == "frame A" else _frame(inst, name)
         frames.append(_grating_frame(im, _pixel(r), min_px, max_px))
     good = [f for f in frames if f.get("ok")]
     if not good:
@@ -506,9 +579,17 @@ def solve_grating_pitch(inst: Instrument) -> Result:
 
 def lattice_focus(inst: Instrument, min_px: float, max_px: float) -> dict:
     """Focus on a lattice at the current 15 um view: coarse focus if the lattice is weak, then the ladder."""
-    hfw = 0.127 / float(_controls(inst)["mag"])
-    img, _ = _frame(inst, "lattice check frame")
+    return lattice_focus_frame(inst, min_px, max_px)[0]
+
+
+def lattice_focus_frame(inst: Instrument, min_px: float, max_px: float,
+                        then: dict | None = None) -> tuple[dict, tuple[np.ndarray, dict] | None]:
+    """lattice_focus; `then` rides on its last write, and its last frame comes back if it was taken at the final
+    settings (focus_ladder_frame), else None."""
+    hfw = 0.127 / float(_control(inst, "mag"))
+    img, ro = _frame(inst, "lattice check frame")
     first = _peak_power(img, min_px, max_px)
+    check = (img, ro)
     cf = None
     # Lattice peak SNR on the fake (dev seeds, 15 um view): 3e5-8e5 in focus, >= 1e5 within ~50 um on every seed,
     # 30-2500 at 131 um. Below 1e5 focus may be past the 15 um ladder's reach, so focus coarsely first; the same
@@ -516,12 +597,13 @@ def lattice_focus(inst: Instrument, min_px: float, max_px: float) -> dict:
     # Calibrated on the fake only: live SNR scale is unknown, and a low bar there costs ~9 s, not the answer.
     strong = 1e5
     if first[1] < strong:
-        cf = coarse_focus(inst)
-        _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
-        first = None
-    foc = focus_ladder(inst, min_px, max_px, strong_snr=strong, first=first)
+        cf = coarse_focus(inst, then={"mag": 0.127 / hfw, "res": RES, "dwell": FOCUS_DWELL})  # back to 15 um
+        first = check = None
+    foc, frame = focus_ladder_frame(inst, min_px, max_px, strong_snr=strong, first=first, then=then)
     foc["coarse"] = cf
-    return foc
+    if frame is None and check is not None and not foc.get("bracket") and not then:
+        frame = check  # strong at once: the ladder took no frame and set nothing, so the check frame is current
+    return foc, frame
 
 
 def solve_lens_period(inst: Instrument) -> Result:
@@ -530,8 +612,7 @@ def solve_lens_period(inst: Instrument) -> Result:
     pix = hfw / 1024
     min_px, max_px = max(0.135e-6 / pix, 5.0), 1.4e-6 / pix  # plausibility band 0.135-1.4 um
     _set(inst, "15 um view", mag=0.127 / hfw, res=RES, dwell=FOCUS_DWELL)
-    foc = lattice_focus(inst, min_px, max_px)
-    _set(inst, "measurement dwell", dwell=1e-6)
+    foc, _ = lattice_focus_frame(inst, min_px, max_px, then={"dwell": 1e-6})  # measurement dwell on its last write
     frames, lats = [], []
     for name in ("frame A", "frame B"):
         im, r = _frame(inst, name)
@@ -688,10 +769,13 @@ def solve(inst: Instrument, briefing: Briefing) -> Result:
     if fn is None:
         res = Result({}, 0.0, f"{spec.challenge_id}: not built yet on this branch (strategy written, no code)")
     else:
+        _KNOWN[id(inst)] = _Known()  # this solve's control values (see _Known)
         try:
             res = fn(inst)
         except Exception as e:  # noqa: BLE001 - one analysis bug must not cost the run; the orchestrator submits
             res = Result({}, 0.0, f"{spec.challenge_id}: measure failed ({type(e).__name__}: {e})")
+        finally:
+            _KNOWN.pop(id(inst), None)
     trace.result("measure", res)
     return res
 

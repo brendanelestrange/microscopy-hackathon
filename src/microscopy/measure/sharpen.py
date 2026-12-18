@@ -31,7 +31,7 @@ def _api():
 def tune(inst: Instrument, control: str, step: float, cost0: float, frame_fn: FrameFn) -> dict:
     """Probe one control at +-step; fit a parabola to the cost and set its vertex (within +-2 steps)."""
     m = _api()
-    x0 = float(m._controls(inst)[control])
+    x0 = float(m._control(inst, control))
     pts = {x0: cost0}
     for x in (x0 - step, x0 + step):
         m._set(inst, f"{control} step", **{control: x})

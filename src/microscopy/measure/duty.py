@@ -58,8 +58,8 @@ def solve_duty(inst: Instrument) -> Result:
     m._set(inst, "15 um view", mag=0.127 / hfw, res=m.RES, dwell=m.FOCUS_DWELL)
     pix = hfw / 1024
     min_px, max_px = max(0.26e-6 / pix, 6.0), 3.1e-6 / pix
-    foc = m.focus_ladder(inst, min_px, max_px)
-    img, ro = m._frame(inst, "upright check")
+    foc, last = m.focus_ladder_frame(inst, min_px, max_px)
+    img, ro = last or m._frame(inst, "upright check")  # the ladder's last frame, if taken at the focus it left
     img, ro = m._upright(inst, img, ro, min_px, max_px)
     gp = m._grating_frame(img, m._pixel(ro), min_px, max_px)
     P0 = gp["P1_px"] * gp["pixel"] if gp.get("ok") else 0.65e-6

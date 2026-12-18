@@ -56,10 +56,10 @@ def _frame_value(cid: str, img: np.ndarray, ro: dict, pixel: float) -> tuple[flo
         s = np.asarray(f["sides_px"])
         return f["side_px"] * pixel, f["side_px"], len(s), float(np.std(s) / np.mean(s)), f
     if cid.startswith("um-asic-m"):
-        tracks = asic.find_tracks(img)
+        tracks = asic.find_tracks(img, keep="central")  # the one the agent centred (only that one is fitted)
         if not tracks:
             return nan, nan, 0, nan, {"why": "no tracks"}
-        t = min(tracks, key=lambda q: math.hypot(q.cx - 512, q.cy - 384))  # the one the agent centred
+        t = tracks[0]
         f = asic.track_frame(img, pixel, t.width)
         return (f["W_px"] * pixel, f["W_px"], 1, nan, f) if f.get("ok") else (nan, nan, 0, nan, f)
     if cid in ("um-mems-width", "um-mems-gap"):
