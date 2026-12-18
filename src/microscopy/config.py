@@ -47,14 +47,18 @@ OUTAGE_PAUSE_S = 2.0  # between tries, if the server does not say how long to wa
 # Knobs run from -1 to 1 (no unit). Bigger steps beat meter rounding; smaller steps follow the curve better.
 GUN_STEP = 0.15  # how far each gun knob is nudged to see which way is up
 # Width w of gun transmission T = exp(-(knob - best)^2 / w) on the real microscope: tilt knobs 0.06, shift knobs
-# 0.10, in all 17 align rounds of the scored runs of 2026-12-17 (fit error < 1e-3). With them, one step per knob is
-# enough (5 writes). If the jump misses, the widths are measured (3 more writes), then the round fallback runs.
+# 0.10, in all 17 align rounds of the scored runs of 2026-12-17 (fit error < 1e-3). With them and the peak at 1,
+# steps on 3 knobs are enough (4-5 writes). If the readings disagree, the widths are measured, then rounds run.
 GUN_WIDTH_TILT = 0.06
 GUN_WIDTH_SHIFT = 0.10
+ALIGN_MAX_WRITES = 30  # cap for one align_column call (normal: 4-5 real, 8 fake); the old code's worst live run used 29
 GUN_MAX_JUMP = 0.6  # longest single move per knob, so one bad reading can't throw us far off
 GUN_MAX_ROUNDS = 4  # fallback rounds if the formula does not hold: 9-10 writes each; the budget is 180 per run
 GUN_GOOD_ENOUGH = 0.98  # stop at this share of beam current: more costs time and barely helps the image
 GUN_MIN_GAIN = 0.02  # a round that gains less than this halves the step
+# First read of the panel meters, before the frame time is known: longer than the longest start frame of the 16
+# challenges (1024x768 at 1.5 us = 1.95 s). Instrument time, and the server leaves its own engine time out of t.
+ALIGN_FIRST_WAIT_S = 2.0
 PANEL_SETTLE_MARGIN_S = 0.05  # wait one frame + this before reading a panel meter (instrument time, not a write)
 METER_STEP = 0.2  # nudge for the aperture and stigmator-centre knobs (the real meters were checked up to here)
 METER_MAX_JUMPS = 4  # 1 write each, after 2 probes; recorded real meters needed 1 jump 52 of 58 times, never over 3
