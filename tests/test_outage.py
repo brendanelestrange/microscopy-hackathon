@@ -77,4 +77,5 @@ def test_align_and_locate_give_the_same_result_on_a_flaky_server():
     assert results[1].debug["recognised"]
     for axis in ("x", "y"):
         assert results[1].answer[axis] == pytest.approx(results[0].answer[axis], abs=2e-6)
-    assert abs(shaky.s.errors()["focus"]) < 1e-4
+    # locate sets the bond pad's focus from the stage wd without images (config.LOCATE_FOCUS): compare with steady
+    assert shaky.controls()["focus"] == pytest.approx(steady.controls()["focus"], abs=1e-4)

@@ -10,7 +10,7 @@ Coordinates: the map is drawn in specimen ("world") coordinates with (0, 0) in t
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -24,6 +24,7 @@ from microscopy.outage import keep_trying
 class StageMap:
     image: np.ndarray  # float32 in [0, 1], row 0 at the top
     pixel_m: float  # metres per map pixel
+    readouts: dict = field(default_factory=dict)  # of the last frame: focus and stage wd, so locate need not ask
 
     def to_stage(self, row: float, col: float) -> tuple[float, float]:
         """Stage (x, y) that puts this map pixel in the middle of the view."""
@@ -31,24 +32,30 @@ class StageMap:
         return -(col - w / 2) * self.pixel_m, -(row - h / 2) * self.pixel_m
 
 
-def take_overview(inst: Instrument) -> StageMap:
-    """Photograph the whole stage (2 writes, 2 images). Leaves the view unrotated and untilted at low mag."""
-    def photograph(stage_y: float) -> tuple[np.ndarray, dict]:
+def take_overview(inst: Instrument, first: dict | None = None, tiles_y: tuple[float, ...] | None = None) -> StageMap:
+    """Photograph the stage (one write + one image per tile). Leaves the view unrotated and untilted at low mag.
+
+    `first`: more controls for the first frame's write (locate's beam settings), so they cost no write of their own.
+    `tiles_y`: stageY of each frame; default +-OVERVIEW_STAGE_Y_M, which together cover the whole stage.
+    """
+    def photograph(stage_y: float, extra: dict) -> tuple[np.ndarray, dict]:
         # One write sets everything: flat, unrotated, zoomed out. Challenges also start with ~10 um of beam shift
         # (bsX, bsY), which would offset every position we report, so clear it here.
-        inst.set(srot=0.0, rot=0.0, tilt=0.0, bsX=0.0, bsY=0.0, mag=config.OVERVIEW_MAG, res="1024x768",
+        inst.set(**extra, srot=0.0, rot=0.0, tilt=0.0, bsX=0.0, bsY=0.0, mag=config.OVERVIEW_MAG, res="1024x768",
                  stageX=0.0, stageY=stage_y)
         return inst.acquire()
 
     tiles = []
-    for stage_y in (config.OVERVIEW_STAGE_Y_M, -config.OVERVIEW_STAGE_Y_M):
-        img, ro = keep_trying(lambda y=stage_y: photograph(y), "stage map")
+    for k, stage_y in enumerate(tiles_y or (config.OVERVIEW_STAGE_Y_M, -config.OVERVIEW_STAGE_Y_M)):
+        extra = dict(first or {}) if k == 0 else {}
+        img, ro = keep_trying(lambda y=stage_y, e=extra: photograph(y, e), "stage map")
         # Use where the stage says it IS, not where we asked it to go.
         at = ro.get("stage") or {}
         tiles.append((img.astype(np.float32) / 65535.0, float(at.get("x", 0.0)), float(at.get("y", stage_y))))
     stage_map = stitch(tiles, pixel_size(ro))
+    stage_map.readouts = ro
     trace.emit("locate", "overview", params={"shape": list(stage_map.image.shape), "pixel_m": stage_map.pixel_m},
-               why="mapped the whole stage in 2 low-magnification frames")
+               why=f"mapped the stage in {len(tiles)} low-magnification frame(s)")
     return stage_map
 
 
