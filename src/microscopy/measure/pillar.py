@@ -127,7 +127,7 @@ def solve_pillar(inst: Instrument) -> Result:
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, f"fold failed ({frames[0].get('why')})", debug={"frames": frames, "focus": foc,
-                                                                                 "tuned": tuned + t2})
+                                                                                 "tuned": tuned + t2, "P0": P0})
     vals = [f["d_px"] * f["pixel"] for f in good]
     value = float(np.mean(vals))
     f0 = good[0]
@@ -141,4 +141,4 @@ def solve_pillar(inst: Instrument) -> Result:
     why = (f"folded radial profile, rim-aware edge: d = {f0['d_px']:.1f} px, period {f0['period_px']:.1f} px, blur "
            f"{f0['sigma_px']:.1f} px; gates failed: {g.failed() or 'none'}")
     return Result({"value": value}, g.confidence, why, debug={"frames": frames, "focus": foc, "tuned": tuned + t2,
-                                                              "gates": g.passed})
+                                                              "gates": g.passed, "P0": P0})
