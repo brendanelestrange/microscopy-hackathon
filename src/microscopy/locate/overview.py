@@ -32,10 +32,11 @@ class StageMap:
         return -(col - w / 2) * self.pixel_m, -(row - h / 2) * self.pixel_m
 
 
-def take_overview(inst: Instrument, first: dict | None = None) -> StageMap:
-    """Photograph the whole stage (2 writes, 2 images). Leaves the view unrotated and untilted at low mag.
+def take_overview(inst: Instrument, first: dict | None = None, tiles_y: tuple[float, ...] | None = None) -> StageMap:
+    """Photograph the stage (one write + one image per tile). Leaves the view unrotated and untilted at low mag.
 
     `first`: more controls for the first frame's write (locate's beam settings), so they cost no write of their own.
+    `tiles_y`: stageY of each frame; default +-OVERVIEW_STAGE_Y_M, which together cover the whole stage.
     """
     def photograph(stage_y: float, extra: dict) -> tuple[np.ndarray, dict]:
         # One write sets everything: flat, unrotated, zoomed out. Challenges also start with ~10 um of beam shift
@@ -45,7 +46,7 @@ def take_overview(inst: Instrument, first: dict | None = None) -> StageMap:
         return inst.acquire()
 
     tiles = []
-    for k, stage_y in enumerate((config.OVERVIEW_STAGE_Y_M, -config.OVERVIEW_STAGE_Y_M)):
+    for k, stage_y in enumerate(tiles_y or (config.OVERVIEW_STAGE_Y_M, -config.OVERVIEW_STAGE_Y_M)):
         extra = dict(first or {}) if k == 0 else {}
         img, ro = keep_trying(lambda y=stage_y, e=extra: photograph(y, e), "stage map")
         # Use where the stage says it IS, not where we asked it to go.
@@ -54,7 +55,7 @@ def take_overview(inst: Instrument, first: dict | None = None) -> StageMap:
     stage_map = stitch(tiles, pixel_size(ro))
     stage_map.readouts = ro
     trace.emit("locate", "overview", params={"shape": list(stage_map.image.shape), "pixel_m": stage_map.pixel_m},
-               why="mapped the whole stage in 2 low-magnification frames")
+               why=f"mapped the stage in {len(tiles)} low-magnification frame(s)")
     return stage_map
 
 

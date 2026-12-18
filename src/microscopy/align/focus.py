@@ -184,19 +184,23 @@ def bracket_search(look: Look, centre: float, step: float = config.FOCUS_STEP_M,
         if len(tried) == n:  # bracketed, or at the end of the range
             break
     v = _peak(tried, scores)
+    if fine <= 0:
+        return v
     for d in (-fine, fine):
         at(v + d)
     return _peak(tried, scores)
 
 
-def focus_target(inst: Instrument, focus: float, wd: float | None = None, first: dict | None = None) -> float:
+def focus_target(inst: Instrument, focus: float, wd: float | None = None, first: dict | None = None,
+                 points: int = config.FOCUS_POINTS, fine: float = config.FOCUS_FINE_M) -> float:
     """locate's focus on its target: returns the best edge score, 0.0 if nothing in view (focus then left alone).
 
     Searches around wd + FOCUS_WD_OFFSET_M instead of around the current focus. Every scored challenge starts
     0.3-0.65 mm out of focus on purpose, while the in-focus setting sat 0-0.2 mm below the stage wd readout in 14
     of the 16 scored runs of 2026-12-17 (config.FOCUS_WD_OFFSET_M has the numbers). `focus` (the current setting)
     and `wd` come from readouts the caller already has, so this reads nothing. `first`: controls to set together
-    with the first focus value (one write instead of two), e.g. the move onto the target.
+    with the first focus value (one write instead of two), e.g. the move onto the target. `points`, `fine`: see
+    bracket_search (3 and 0 for a quick focus: 3 images when the peak lies within wd -0.2 .. 0 mm).
     Images: 7 when the window holds the peak, at most FOCUS_MAX_LOOKS; writes: one per image + the final setting.
     """
     pending = dict(first or {})
@@ -217,7 +221,7 @@ def focus_target(inst: Instrument, focus: float, wd: float | None = None, first:
 
     centre = focus if wd is None else wd + config.FOCUS_WD_OFFSET_M
     scores: list[float] = []
-    best = bracket_search(look, centre)
+    best = bracket_search(look, centre, points=points, fine=fine)
     if best is None:
         keep_trying(lambda: inst.set(focus=focus), "restoring the focus")
         trace.emit("align", "autofocus", params={"focus": focus, "centre": centre, "images": len(scores)},

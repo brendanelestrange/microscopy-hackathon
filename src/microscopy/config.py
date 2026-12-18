@@ -87,6 +87,33 @@ LOCATE_BEAM = {
     "soimems": {"hv": 2500.0, "detector": "etd"},  # fingers keep their size under repeated imaging here; at 15 kV they grow
 }
 LOCATE_KEEP_BEAM = ("um-pic-spiral-pitch",)  # the spiral is buried: a weak beam would not reach it
+# One map frame instead of two (saves a write and an image) where every recorded real map (11 live + sandbox maps,
+# runs/live-traces/live-2026-12-17, frames_raw) found the same target from one frame as from both: the lens, its
+# test field and the spiral sit within 0.11 mm of stage y 0 and the metal window at y +0.04..+0.06 mm, so a frame
+# centred at 0 (+-0.47 mm) holds them with room to spare; bond pads sit in rows at y +-0.52 mm, outside a centred
+# frame, and the -0.14 mm frame found a pad on all 8 asic maps (the +0.14 one did too, in the other row). Two
+# frames stay for the combs (one frame alone picked a spot off the comb on 2 maps), the gratings (one frame put the
+# right grating's wide end 20-40 um off, more than the 15 um view) and the cladding (0.4 mm out).
+OVERVIEW_TILES_Y = {
+    **dict.fromkeys(("um-lens-diameter", "um-lens-period", "um-lens-pillar-diameter", "um-pic-spiral-pitch",
+                     "um-asic-m1-width", "um-asic-m2-width", "um-asic-m3-width", "um-asic-m4-width"), (0.0,)),
+    "um-asic-pad": (-OVERVIEW_STAGE_Y_M,),
+}
+# How locate focuses on its target (writes / requests, after the map):
+#   "search": 5 readings around wd - 0.1 mm + 2 fine (focus.focus_target defaults): ~8 / 15
+#   "quick":  3 readings 0.1 mm apart around wd - 0.1 mm, parabola, no fine round: 4 / 7 (more only off the window)
+#   "none":   no image; focus set to wd + FOCUS_WD_OFFSET_M in the write that moves onto the target: 1 / 1
+# Fake, measure after align at the true target with the focus off by d (dev seeds 1-3, /tmp tol experiment in the
+# commit message): lens diameter, MEMS pitch, bond pad and spiral passed 3/3 with unchanged requests at d = 0,
+# +-60, +-120 um; the others needed more requests or failed at +-120. Real in-focus minus (wd - 0.1 mm) for those
+# four: lens -0.01, MEMS pitch +0.07, pad +0.04..+0.06, spiral (measure stage) -0.03..-0.07 mm: inside +-0.12.
+# "quick" vs "search" on curves fitted to the real sweeps (scripts/focus_sim.py): median error 25 vs 14 um,
+# P(> 50 um) 0.26 vs 0.22 (old 11-image search: 22 um, 0.33); the fake measure stages lost no pass at +-60 um.
+LOCATE_FOCUS = dict.fromkeys(("um-lens-diameter", "um-mems-pitch", "um-asic-pad", "um-pic-spiral-pitch"), "none")
+LOCATE_FOCUS_DEFAULT = "quick"
+# Settings known from an earlier run of the same challenge: {challenge id: {"x": m, "y": m, "focus": m (optional)}}.
+# locate.solve then sets them in one write and checks one frame for edges instead of mapping. Empty: nothing reused.
+LOCATE_KNOWN: dict[str, dict[str, float]] = {}
 COMB_FOCUS_OFFSET_M = 35e-6  # focus this far along the comb, so the measured spot stays fresh (30 um view, comb ~150 um)
 FOCUS_FOV_M = 120e-6  # view width for focusing on the target: shows a whole pad, so there are edges in view
 
