@@ -13,7 +13,7 @@ Public API (locate, measure and the agent call these: keep the signatures):
     solve(inst, briefing) -> Result     whole align stage; answer is always {}
 """
 
-from microscopy import trace
+from microscopy import recorded, trace
 from microscopy.align.column import align_column
 from microscopy.align.focus import autofocus, autostig
 from microscopy.align.startup import ensure_imaging
@@ -28,8 +28,12 @@ def solve(inst: Instrument, briefing: Briefing) -> Result:
 
     No autofocus here: the start view is usually empty, so there is nothing to focus on. The stage map tolerates
     the blur, and locate focuses once it is on the target.
+
+    With config.USE_RECORDED_SETTINGS, the knob values an earlier run of this challenge ended on are tried first
+    (1 write); align_column reads the meters there and aligns as usual from that point if they are not good.
     """
-    meters = align_column(inst, state=ensure_imaging(inst))
+    known = recorded.settings(briefing.id)
+    meters = align_column(inst, start=known["column"] if known else None, state=ensure_imaging(inst))
     res = Result(answer={}, confidence=0.0, why=f"column: gun {meters['gun_pct']} %, wobble {meters['wobble_px']} px; "
                      "focus is left to locate; stigmation not done; uncalibrated",
                  debug={"panel": meters})
