@@ -458,6 +458,55 @@ def _mems_pitch_frame(img: np.ndarray, pixel: float) -> dict:
             "doubt": pc.doubt, "pixel": pixel}
 
 
+def _finger_pitch_frame(img: np.ndarray, pixel: float) -> dict:
+    """Moving-finger pitch from comb.comb_frame: the comb period its fingers and gaps add up to.
+
+    Sandbox seed 1 (2026-12-17): on three frames where _mems_pitch_frame read 4.99, 2.02 and 2.01 um (it fitted the
+    texture of the backbone bar, which filled the middle of the view), this read 17.443, 17.447 and 17.448 um; the
+    old main's finger-edge method read 17.444 um. comb_frame refuses a reading unless two fingers plus both gaps
+    add up to the period (closure), so a period that is not the moving-finger pitch does not pass.
+    P_centres_px is the same pitch from finger centres two apart (independent of the autocorrelation).
+    """
+    from microscopy.measure import comb
+
+    f = comb.comb_frame(img, pixel, "width")
+    if not f.get("ok") or not math.isfinite(f.get("period_px", math.nan)):
+        return {"ok": False, "why": f.get("why", "no period")}
+    c = np.asarray(f["centres_px"], float)
+    two = c[2:] - c[:-2]
+    two = two[np.isfinite(two)]
+    return {"ok": True, "P_px": float(f["period_px"]), "pixel": pixel, "n_fingers": int(f["n_fingers"]),
+            "P_centres_px": float(np.median(two)) if len(two) else math.nan, "closure": float(f["closure"]),
+            "phi_deg": f["phi_deg"], "transposed": bool(f.get("transposed", False))}
+
+
+def _solve_mems_pitch_fingers(inst: Instrument, first: dict, hfw: float) -> Result:
+    """um-mems-pitch from the finger reading of the frame in view (first) and of a second frame."""
+    g = Gates()
+    tol = 0.01
+    img_b, ro_b = _frame(inst, "frame B")
+    frames = [first, _finger_pitch_frame(img_b, _pixel(ro_b))]
+    good = [f for f in frames if f.get("ok")]
+    vals = [f["P_px"] * f["pixel"] for f in good]
+    value = float(np.mean(vals))
+    g.check("G4 fingers", first["n_fingers"] >= 6)  # three periods of fingers at least
+    g.check("G5 closure", abs(first["closure"] - 1) <= tol)
+    g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
+    g.check("G8 centres", abs(first["P_centres_px"] / first["P_px"] - 1) <= tol / 2)  # NaN fails
+    g.check("G9 plausible", 4e-6 < value < 6e-5)
+    why = (f"comb period from {first['n_fingers']} fingers (width + gaps close to {first['closure']:.4f}, "
+           f"hfw {hfw * 1e6:.0f} um); gates failed: {g.failed() or 'none'}")
+    return Result({"value": value}, g.confidence, why, debug={"frames": frames, "gates": g.passed, "method": "fingers"})
+
+
+def _edge_pitch_frame(img: np.ndarray, pixel: float) -> dict:
+    """_mems_pitch_frame, with its ValueError (an empty sheared profile, seen on real sandbox frames) as not ok."""
+    try:
+        return _mems_pitch_frame(img, pixel)
+    except ValueError as e:
+        return {"ok": False, "why": f"edge fit raised {e}"}
+
+
 def solve_mems_pitch(inst: Instrument) -> Result:
     g = Gates()
     hfw = FOV_M["um-mems-pitch"]
@@ -467,7 +516,13 @@ def solve_mems_pitch(inst: Instrument) -> Result:
     if box is not None and _centre_on_box(inst, box, ro, "centre the comb"):
         img, ro = _frame(inst, "centred comb frame")
     img, ro = _upright(inst, img, ro, 6, 400)
-    m = _mems_pitch_frame(img, _pixel(ro))
+    # The finger reading first: it checks itself (closure) and was right on real frames where the edge fit below, the
+    # strategy's method, locked onto other periodic texture. On the fake both pass every dev seed (finger reading
+    # within 0.11 %, edge fit within 0.05 %); the edge fit stays as the fallback.
+    fingers = _finger_pitch_frame(img, _pixel(ro))
+    if fingers.get("ok"):
+        return _solve_mems_pitch_fingers(inst, fingers, hfw)
+    m = _edge_pitch_frame(img, _pixel(ro))
     if m.get("ok"):
         # hfw: >= 8 periods, narrowest interval >= 8 px (strategy G4); else keep 200 um
         P_m = m["P_px"] * _pixel(ro)
@@ -478,11 +533,11 @@ def solve_mems_pitch(inst: Instrument) -> Result:
             hfw = want
             _set(inst, "measurement view", mag=0.127 / hfw)
             img, ro = _frame(inst, "frame A")
-            m = _mems_pitch_frame(img, _pixel(ro))
+            m = _edge_pitch_frame(img, _pixel(ro))
     frames = [m]
     if not m.get("ok"):  # one frame (see the note above _Known); a second only if the first failed
         img_b, ro_b = _frame(inst, "frame B")
-        frames.append(_mems_pitch_frame(img_b, _pixel(ro_b)))
+        frames.append(_edge_pitch_frame(img_b, _pixel(ro_b)))
     good = [f for f in frames if f.get("ok")]
     if not good:
         return Result({}, 0.0, "no comb edges found", debug={"frames": frames})

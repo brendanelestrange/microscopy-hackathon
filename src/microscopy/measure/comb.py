@@ -43,6 +43,17 @@ CLOSURE_TOL = 0.05  # |2 W + g_a + g_b - P| / P
 RUN_AGREE = 0.3  # |fitted width / thresholded run width - 1|
 P_DEFAULT = 15e-6  # comb period if none could be read (live: 14.4-17.5 um)
 VIEW_PERIODS = 4.0  # finger view = this many comb periods (see solve_comb)
+# Beam spot for the whole solver. The MEMS challenges start at spot 6 (14.4 pA); the fingers charge under it and read
+# wider. Sandbox seed 1, challenge start, 70 um view, same fingers and focus (2026-12-17): spot 3 (2.7 pA) read
+# W 3.275 / gap 1.71 (rim-box) and 3.328 / 1.665 um (jumps) on 8 frames in a row; spot 6 read the same for 2 frames,
+# then 3.41, 3.50, 3.52 / 1.54; back at spot 3 it returned to 3.29 / 1.70 within 3 frames. Truth 3.319 / 1.675 um
+# (docs/HARNESS_TRUTH.md). The scripted runs at spot 6 answered 3.543 and 1.552 um after their tuning frames.
+SPOT = 3
+# A rim-box fit whose blur sits at its lower bound (0.2 px) has not resolved the edge shape, and its edges sit about
+# 20 nm inside the steepest jump: at spot 3, sharp, it read W -1.3 % and gap +2.0 % against the seed 1 truth at 70 and
+# 50 um views, the jumps +-0.3 % and +-0.6 %. With the blur resolved (1.3-1.4 px, the server-accepted frames of the
+# scored um-mems-gap run) the two agree to 0.1 %. So at or below this blur the jumps are the answer.
+SIGMA_UNRESOLVED_PX = 0.25
 
 
 def _api():
@@ -260,14 +271,17 @@ def _upright_frame(a: np.ndarray) -> dict:
     base.update({"period_px": period, "rim_box_failed": rb_bad, "jumps_failed": jp_bad})
     if rb_bad and jp_bad:
         return {**base, "why": f"self-check failed: rim-box {rb_bad}; jumps {jp_bad}"}
-    main, alt, pairs, method = (rb, jp, fits, "rim-box") if not rb_bad else (jp, rb, jumps, "jumps")
+    sigma = float(np.median(sigmas)) if sigmas else 3.0
+    unresolved = not rb_bad and not jp_bad and sigma <= SIGMA_UNRESOLVED_PX
+    use_rb = not rb_bad and not unresolved
+    main, alt, pairs, method = (rb, jp, fits, "rim-box") if use_rb else (jp, rb, jumps, "jumps")
     alt_ok = not (jp_bad if method == "rim-box" else rb_bad)
     return {**base, **main, "ok": True, "method": method,
             "closure": (2 * main["width_px"] + main["gap_px"] + main["gap_wide_px"]) / period,
             "alt_width_px": alt["width_px"] if alt_ok else math.nan,
             "alt_gap_px": alt["gap_px"] if alt_ok else math.nan,
             # blur from the box fits (sharpen's input); 3 px (the sharpen bar) if no box fit converged
-            "sigma_px": float(np.median(sigmas)) if sigmas else 3.0,
+            "sigma_px": sigma, "unresolved": unresolved,
             "centres_px": [(q[0] + q[1]) / 2 * cos if q is not None else math.nan for q in pairs]}
 
 
@@ -303,7 +317,9 @@ def solve_comb(inst: Instrument, quantity: str) -> Result:
     cid = f"um-mems-{quantity}"
     tol = _tolerance(cid)
     hfw = m.FOV_M[cid]
-    m._set(inst, "full-comb view", mag=0.127 / hfw, res=m.RES, dwell=2e-6)
+    # SPOT goes in with the first view: no extra action, and the three wide frames give charge left by locate's
+    # frames time to drain (3 frames in the sandbox) before the finger view.
+    m._set(inst, "full-comb view", mag=0.127 / hfw, res=m.RES, dwell=2e-6, spot=SPOT)
     img, ro = m._frame(inst, "comb check frame")
     box = m._texture_box(img)
     if box is not None and m._centre_on_box(inst, box, ro, "centre the comb"):
@@ -332,8 +348,10 @@ def solve_comb(inst: Instrument, quantity: str) -> Result:
     # Blur moves the edges before the fitted sigma passes sharpen's 3 px bar: the accepted live frame blurred by
     # 100 nm (sigma 1.8-2.4 px) reads the gap -2 % by rim-box and -7 % by jumps. The two readings part as blur
     # grows (0.3 % sharp, 5-7 % at +100 nm), so while they differ by more than tol / 2, tune as sharpen does.
+    # An unresolved blur (SIGMA_UNRESOLVED_PX) is as sharp as this view can show: nothing left to tune, and the two
+    # methods then differ by the rim-box's own offset, not by blur.
     for control, step in (("focus", 40e-6), ("stigY", 0.2), ("stigX", 0.2)):
-        if sharpen.spent(tuned) or not fa.get("ok") or not methods_diff(fa, quantity) > tol / 2:
+        if sharpen.spent(tuned) or not fa.get("ok") or fa.get("unresolved") or not methods_diff(fa, quantity) > tol / 2:
             break
         try:
             tuned.append(sharpen.tune(inst, control, step, float(fa["sigma_px"]) ** 2, frame_fn))
@@ -362,7 +380,10 @@ def solve_comb(inst: Instrument, quantity: str) -> Result:
     g.check("G4 fingers", f0["n_fingers"] >= 3)
     g.check("G5 blur", f0["sigma_px"] <= max(3.0, 2 * tol * f0["W_px"]))
     g.check("G6 A/B", len(vals) == 2 and abs(vals[0] - vals[1]) / value <= tol / 4)
-    g.check("G10 rim-box and jumps agree", all(d <= tol / 2 for d in diffs))  # NaN (one refused) fails
+    # NaN (one refused) fails. A frame with unresolved blur passes: there the gate's purpose, catching blur, is met
+    # by the blur itself.
+    g.check("G10 rim-box and jumps agree, or blur unresolved",
+            all(d <= tol / 2 or f.get("unresolved") for d, f in zip(diffs, good, strict=True)))
     if quantity == "width":
         g.check("G7 finger spread", f0["width_spread"] <= tol / 2)
         g.check("G9 plausible", 0.9e-6 <= value <= 13e-6)
