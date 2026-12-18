@@ -14,6 +14,7 @@ from microscopy.align.column import (
     parabola_peak_offset,
     zero_of_distance_meter,
 )
+from microscopy.challenges import briefing
 from microscopy.instrument.fake import FakeInstrument, FakeTwinError
 
 REAL_GUN_WIDTHS = np.array([0.06, 0.06, 0.10, 0.10])  # fitted to every gun reading of the scored runs, 2026-12-17
@@ -106,14 +107,17 @@ def test_column_is_aligned_from_the_challenge_start(cid, seed):
 
 
 @pytest.mark.parametrize("seed", [1, 2, 3, 4])
-def test_real_gun_takes_five_writes(seed):
+def test_real_gun_takes_four_or_five_writes_for_everything(seed):
+    """With the real gun widths, 3 steps fix the gun up to the sign of the 4th knob; the meters ride along."""
     inst = FakeInstrument.for_challenge("um-lens-diameter", seed=seed)
     real_gun(inst)
-    align.align_column(inst)
-    gun_writes = [e for e in inst.ledger.events if e["kind"] == "set" and "gtX" in e]
-    assert len(gun_writes) == 5
+    meters = align.align_column(inst)
+    err = inst.s.errors()
     assert inst.s.transmission() > 0.99
-    assert inst.ledger.writes <= 12
+    assert meters["wobble_px"] <= config.WOBBLE_GOOD_ENOUGH_PX
+    assert math.hypot(err["scX"], err["scY"]) < 0.05
+    assert inst.ledger.writes <= 6
+    assert inst.ledger.requests <= 13
 
 
 def test_aperture_and_stig_centre_share_writes():
@@ -142,7 +146,32 @@ def test_stig_meter_that_also_reads_the_aperture_is_still_aligned():
     err = inst.s.errors()
     assert math.hypot(err["apX"], err["apY"]) < 0.03
     assert meters["stig_shift_px"] <= config.STIG_SHIFT_GOOD_ENOUGH_PX
-    assert any(e["action"] == "meter_alone" for e in trace.get().events[seen:])
+    assert any(e["action"] == "part_alone" for e in trace.get().events[seen:])
+
+
+def test_good_start_setting_costs_one_write():
+    inst = FakeInstrument.for_challenge("um-asic-pad", seed=3)
+    truth = {k: inst.scene.truth.get(k, 0.0) for k in ("gtX", "gtY", "gsX", "gsY", "apX", "apY", "scX", "scY")}
+    meters = align.align_column(inst, start=truth)
+    assert (inst.ledger.writes, inst.ledger.requests) == (1, 2)
+    assert meters["gun_pct"] == 100 and meters["wobble_px"] == 0 and meters["stig_shift_px"] == 0
+
+
+def test_wrong_start_setting_is_aligned_from_there():
+    inst = FakeInstrument.for_challenge("um-asic-pad", seed=3)
+    truth = inst.scene.truth
+    align.align_column(inst, start={"gtX": truth.get("gtX", 0.0) + 0.2, "apX": truth.get("apX", 0.0) - 0.3})
+    err = inst.s.errors()
+    assert inst.s.transmission() > 0.95
+    assert math.hypot(err["apX"], err["apY"]) < 0.03
+
+
+def test_solve_on_the_real_meters_takes_about_ten_requests():
+    inst = FakeInstrument.for_challenge("um-mems-gap", seed=2)
+    real_gun(inst)
+    align.solve(inst, briefing("um-mems-gap"))
+    assert inst.ledger.writes <= 5
+    assert inst.ledger.requests <= 11
 
 
 def test_already_aligned_column_is_left_alone():
@@ -172,7 +201,7 @@ def break_server(inst, first_bad_write, bad_writes, status=503):
     inst.s.set = flaky
 
 
-@pytest.mark.parametrize("write", [3, 7, 9, 11])  # gun steps, gun width steps, meter probes, meter jump
+@pytest.mark.parametrize("write", [2, 4, 6, 8])  # shared probes, first jump, gun width steps, last gun jump
 def test_recovers_from_an_outage(write):
     inst = FakeInstrument.for_challenge("um-asic-pad", seed=2)
     inst.retry_until_s = 0  # client gives up at once, so the error reaches align's own outage recovery
