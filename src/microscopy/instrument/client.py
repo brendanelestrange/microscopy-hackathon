@@ -245,15 +245,25 @@ class Instrument:
         return out
 
 
+def key_name() -> str:
+    """Which environment variable holds the operator key for this process: SEMTWIN_KEY, or the one named in
+    SEMTWIN_KEY_NAME (e.g. SEMTWIN_KEY2). Each operator key has its own sandbox and its own one attempt per challenge,
+    so the choice is explicit and never falls back to another key."""
+    return os.environ.get("SEMTWIN_KEY_NAME") or "SEMTWIN_KEY"
+
+
 def client():
-    """semtwin.Client from SEMTWIN_URL / SEMTWIN_KEY (.env is loaded)."""
+    """semtwin.Client from SEMTWIN_URL and the operator key named by key_name() (.env is loaded)."""
     from dotenv import load_dotenv
     from semtwin import Client  # installed from the organisers' repo
 
     load_dotenv()
-    key = os.environ.get("SEMTWIN_KEY")
+    name = key_name()
+    if not name.startswith("SEMTWIN_KEY"):
+        raise SystemExit(f"SEMTWIN_KEY_NAME={name!r} is not a SEMTWIN_KEY* variable")
+    key = os.environ.get(name)
     if not key:
-        raise SystemExit("SEMTWIN_KEY not set. Run `uv run python scripts/register.py` or edit .env")
+        raise SystemExit(f"{name} not set. Run `uv run python scripts/register.py` or edit .env")
     return Client(os.environ.get("SEMTWIN_URL", DEFAULT_URL), key)
 
 
