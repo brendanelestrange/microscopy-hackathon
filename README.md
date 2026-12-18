@@ -13,9 +13,9 @@ All 16 challenges are `measure`, one attempt each, no restart. Wrong answer = 0 
 4. Get **your own** API key. Keys are per person: never share or commit them.
    - Team: **boat-crew-2**. Run this with your own name (letters, digits, `-`, `_`):
      ```bash
-     uv run python scripts/register.py --team boat-crew-2 --operator <your-name> --team-code cbI7Cg3--ZdegjVe
+     uv run python scripts/register.py --team boat-crew-2 --operator <your-name> --team-code <team-code>
      ```
-   - The team code lets anyone join our team: keep this repo **private**.
+   - The team code lets anyone join our team: it is not in this repo, ask Brendan for it.
    - Operator names already taken: `brendan`. Pick a different one (a taken name gives `409 name_taken`).
    - This writes `SEMTWIN_URL` and `SEMTWIN_KEY` to `.env` (git-ignored).
    - Already have a key? `cp .env.example .env` and paste it in.
