@@ -4,9 +4,9 @@ import math
 
 import pytest
 
-from microscopy import scoring
+from microscopy import config, scoring
 from microscopy.harness.cases import build_cases, is_holdout
-from microscopy.harness.metrics import calibration, summarize
+from microscopy.harness.metrics import calibration, est_live_s, summarize
 from microscopy.harness.runner import run_case
 from microscopy.instrument.fake import FakeInstrument
 
@@ -33,7 +33,9 @@ def test_harness_row_has_module_metrics(tmp_path, module):
     (case,), _ = build_cases("fake", seeds=[1], challenge_ids=["um-asic-pad"])
     row = run_case(case, module, tmp_path)
     assert row["error"] is None, row.get("traceback")
-    assert {"wall_s", "est_live_s", "requests", "writes", "dose_C", "touch_alarms"} <= set(row)
+    assert {"wall_s", "est_live_s", "requests", "writes", "images", "dose_C", "touch_alarms"} <= set(row)
+    assert sum(row["calls"].values()) == row["requests"]
+    assert row["est_live_s"] == pytest.approx(est_live_s(row["calls"]), abs=0.01)
     expect = {"align": "focus_err_m", "locate": "pos_err_m", "measure": "rel_err", "all": "score_if_submitted"}[module]
     assert expect in row
     assert (tmp_path / "cases" / case.name / module / "trace.jsonl").exists()
@@ -71,3 +73,10 @@ def test_committed_mini_fixtures_run_in_the_harness(tmp_path):
     assert cases
     row = run_case(cases[0], "align", tmp_path)
     assert row["error"] is None, row.get("traceback")
+
+
+def test_time_model_prices_each_call_kind():
+    lat = config.LIVE_S_PER_CALL
+    assert est_live_s({"acquire": 2, "set": 3, "wait": 1}) == pytest.approx(2 * lat["acquire"] + 3 * lat["set"] + lat["wait"])
+    assert est_live_s({"something_new": 1}) == pytest.approx(lat["readouts"])  # unknown kinds cost a read
+    assert lat["acquire"] > lat["set"] > lat["readouts"]  # an image costs far more than a read

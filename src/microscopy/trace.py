@@ -38,6 +38,7 @@ import math
 import os
 import time
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -115,28 +116,44 @@ class FileTracer(MemoryTracer):
         self.path = run_dir / "trace.jsonl"
         self._f = self.path.open("a")
         self._n_img = 0
+        # Frames are encoded and written on one background thread: PNG encoding took ~12 ms per frame (+37 ms with
+        # MICROSCOPY_RAW_FRAMES) on the run's own thread, and the run's wall clock counts. close() waits for them.
+        self._saver = ThreadPoolExecutor(max_workers=1, thread_name_prefix="trace-frames")
 
     def _save_image(self, img: np.ndarray) -> str | None:
         if not self.save_images:
             return None
+        name = f"frames/{self._n_img:05d}.png"
+        self._saver.submit(self._write_frame, np.array(img, copy=True), self._n_img, name)  # copy: caller may edit it
+        self._n_img += 1
+        return name
+
+    def _write_frame(self, img: np.ndarray, n: int, name: str) -> None:
         from PIL import Image
 
         from microscopy.imaging.preprocess import view8
 
-        name = f"frames/{self._n_img:05d}.png"
-        Image.fromarray(view8(img, self.image_max_px)).save(self.run_dir / name)
-        if os.environ.get("MICROSCOPY_RAW_FRAMES") == "1":  # full-res 16-bit copy, e.g. for training data
-            raw = self.run_dir / "frames_raw"
-            raw.mkdir(exist_ok=True)
-            Image.fromarray(np.ascontiguousarray(img).astype(np.uint16)).save(raw / f"{self._n_img:05d}.png")
-        self._n_img += 1
-        return name
+        try:
+            tmp = self.run_dir / f"{name}.part"  # rename when done: the live dashboard never sees half a PNG
+            Image.fromarray(view8(img, self.image_max_px)).save(tmp, format="PNG")
+            os.replace(tmp, self.run_dir / name)
+            if os.environ.get("MICROSCOPY_RAW_FRAMES") == "1":  # full-res 16-bit copy, e.g. for training data
+                raw = self.run_dir / "frames_raw"
+                raw.mkdir(exist_ok=True)
+                Image.fromarray(np.ascontiguousarray(img).astype(np.uint16)).save(raw / f"{n:05d}.png")
+        except Exception as e:  # noqa: BLE001 - a lost frame must never stop the run
+            print(f"trace: could not save {name}: {type(e).__name__}: {e}")
+
+    def flush_frames(self) -> None:
+        """Wait until every frame emitted so far is on disk."""
+        self._saver.submit(lambda: None).result()
 
     def _write(self, ev: dict) -> None:
         self._f.write(json.dumps(ev) + "\n")
         self._f.flush()  # the live dashboard tails this file
 
     def close(self) -> None:
+        self._saver.shutdown(wait=True)
         self._f.close()
 
 

@@ -79,10 +79,57 @@ def test_near_deadline_skips_locate_but_still_measures(stub_inst, monkeypatch):
     r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"))
     assert ran == ["microscopy.measure"] and r.answer == {"value": 2e-6}
 
-    stub_inst.ledger.run = {"time_used": orchestrator.config.SUBMIT_DEADLINE_S + 1}
+    stub_inst.ledger.run = {"time_used": orchestrator.config.SUBMIT_DEADLINE_S + 1}  # the final stage may still run
+    ran.clear()
+    r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"))
+    assert ran == ["microscopy.measure"] and r.answer == {"value": 2e-6}
+
+    stub_inst.ledger.run = {"time_used": orchestrator.config.HARD_STOP_S + 1}
     ran.clear()
     r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"))
     assert ran == [] and r.why.startswith("FALLBACK")
+
+
+def _stage_spending(inst, n_writes: int, name: str, log: list):
+    def solve(i, b):
+        for k in range(n_writes):
+            inst.set(focus=0.01 + k * 1e-6)
+        log.append(name)
+        return Result({"value": 2e-6} if name == "measure" else {}, 0.5)
+    return solve
+
+
+def test_action_budget_keeps_the_submit(stub_inst, monkeypatch):
+    """Live um-pic-grating-pitch / um-lens-period: 180 writes, then submit got 404. The guard keeps the submit."""
+    log: list = []
+    monkeypatch.setattr(align, "solve", _stage_spending(stub_inst, 500, "align", log))  # would spend everything
+    monkeypatch.setattr(locate, "solve", _stage_spending(stub_inst, 1, "locate", log))
+    monkeypatch.setattr(measure, "solve", _stage_spending(stub_inst, 1, "measure", log))
+    r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"), dry_run=False, confirm=lambda b, r: True)
+    cap = orchestrator.config.ACTION_BUDGET - orchestrator.config.ACTION_RESERVE
+    assert log == []  # every stage hit the guard: align after `cap` writes, the others at their first write
+    assert stub_inst.ledger.writes == cap + 1  # the submit went through as the last allowed action
+    assert stub_inst.s.submitted and r.debug["submitted"]
+    assert "RunBudgetSpent" in r.debug["stages"]["align"]["why"]
+
+
+def test_running_early_stage_is_stopped_at_its_cutoff(stub_inst, monkeypatch):
+    """Align still running at SUBMIT_DEADLINE_S - FINAL_STAGE_RESERVE_S is stopped, so measure gets its time."""
+    cfg = orchestrator.config
+    log: list = []
+
+    def slow_align(i, b):
+        stub_inst.ledger.run = {"time_used": cfg.SUBMIT_DEADLINE_S - cfg.FINAL_STAGE_RESERVE_S + 1}  # clock runs on
+        stub_inst.acquire()  # refused
+        log.append("align")
+        return Result({}, 1.0)
+
+    monkeypatch.setattr(align, "solve", slow_align)
+    monkeypatch.setattr(locate, "solve", _stage_spending(stub_inst, 0, "locate", log))
+    monkeypatch.setattr(measure, "solve", _stage_spending(stub_inst, 1, "measure", log))
+    r = orchestrator.run(stub_inst, challenges.briefing("um-mems-gap"))
+    assert log == ["measure"] and r.answer == {"value": 2e-6}
+    assert stub_inst.stop_at_s == cfg.HARD_STOP_S  # restored after the stage
 
 
 def test_cli_live_requires_both_flags():

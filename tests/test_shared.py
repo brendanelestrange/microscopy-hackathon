@@ -94,3 +94,16 @@ def test_ensure_imaging_pumps_and_turns_beam_on():
     align.ensure_imaging(inst)
     ro = inst.readouts()
     assert ro["vacuum"] == "vac" and ro["beam"]
+
+
+def test_trace_frames_are_written_off_the_run_thread(tmp_path):
+    img = edges_image()
+    with trace.run(tmp_path / "r2") as tr:
+        ev = tr.emit("instrument", "acquire", image=img)
+        img[:] = 0  # the caller may reuse its array: the saved frame is a copy
+        tr.flush_frames()
+        assert (tr.run_dir / ev["image"]).exists()
+    from PIL import Image
+
+    assert np.asarray(Image.open(tr.run_dir / ev["image"])).std() > 0
+    assert not list((tr.run_dir / "frames").glob("*.part"))
