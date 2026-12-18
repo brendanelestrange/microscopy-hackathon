@@ -41,6 +41,7 @@ from microscopy.measure.stig import MIN_CONTRAST, STIG_COARSE, best_stig, stig_c
 from microscopy.outage import keep_trying
 
 STIG_FOV_M = 30e-6  # stig shows here when it shows at all (live: 30 um sweeps peaked, measuring-view repeats did not)
+WEAK_PEAK_CONTRAST = 1.25  # best / median for a peak inside the sweep range (see sweep)
 MAX_WRITES = 30  # contract with the agent's budget table (config.TOOL_WRITES["refocus"])
 COARSE_SPAN, COARSE_STEPS = 160e-6, 9  # main's first autofocus; live moves reached 130-170 um
 NOSTIG_REFINE = 10e-6  # main's refine spacing after the coarse focus (40 um / 4)
@@ -125,7 +126,14 @@ def refocus(inst: Instrument) -> None:
                  for k, v in enumerate(STIG_COARSE)]
         ys = [score for score, _ in looks]
         contrast, sure = stig_contrast(ys), looks[int(np.argmax(ys))][1]
-        shows = contrast >= MIN_CONTRAST and sure >= config.FOCUS_MIN_SIGNIFICANCE
+        # Scored runs 2026-12-17: every fine-feature run whose sweep found a peak was right, every run where it
+        # "did not show" was wrong. Two of the refused sweeps had a real peak inside the range at low contrast
+        # (M2 1.32 at +0.3..+0.6, tilt height 1.80 at +0.3; accepted sweeps on the same specimens landed at +0.45 and
+        # +0.34). A flat sweep read 1.03, so 1.25 with the best point not at either end keeps noise out.
+        i = int(np.argmax(ys))
+        inside = 0 < i < len(ys) - 1
+        shows = (sure >= config.FOCUS_MIN_SIGNIFICANCE
+                 and (contrast >= MIN_CONTRAST or (inside and contrast >= WEAK_PEAK_CONTRAST)))
         return ys, shows, {"stigs": [float(v) for v in STIG_COARSE], "scores": [round(v) for v in ys],
                            "contrast": contrast, "significance": sure}
 
