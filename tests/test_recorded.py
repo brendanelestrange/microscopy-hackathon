@@ -43,3 +43,13 @@ def test_wrong_knobs_fall_back_to_aligning(monkeypatch):
     res = align.solve(inst, challenges.briefing(CID))
     assert inst.ledger.writes > 1
     assert res.debug["panel"]["gun_pct"] >= 98
+
+
+def test_only_verified_targets_are_reused(monkeypatch):
+    from microscopy import locate
+
+    monkeypatch.setattr(config, "USE_RECORDED_SETTINGS", True)
+    assert locate._recorded_target("um-lens-diameter").keys() == {"x", "y", "focus"}
+    assert locate._recorded_target("um-pic-spiral-pitch") is None  # that run went to the wrong structure
+    monkeypatch.setattr(config, "USE_RECORDED_SETTINGS", False)
+    assert locate._recorded_target("um-lens-diameter") is None

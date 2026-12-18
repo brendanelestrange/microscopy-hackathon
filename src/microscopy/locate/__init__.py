@@ -12,7 +12,7 @@ Pixel -> stage at srot=0, rot=0, tilt=0: dX = -(u-512)*pixel, dY = -(v-384)*pixe
 
 import numpy as np
 
-from microscopy import config, trace
+from microscopy import config, recorded, trace
 from microscopy.align.focus import edge_score, focus_target
 from microscopy.challenges import spec_for
 from microscopy.instrument import Instrument
@@ -50,6 +50,7 @@ def solve(inst: Instrument, briefing: Briefing, known: dict | None = None) -> Re
     spec = spec_for(briefing)
     beam = {} if spec.challenge_id in config.LOCATE_KEEP_BEAM else config.LOCATE_BEAM.get(spec.specimen, {})
     known = config.LOCATE_KNOWN.get(spec.challenge_id) if known is None else known
+    known = known or _recorded_target(spec.challenge_id)
     if known:
         res = _reuse(inst, known, beam)
         if res is not None:
@@ -81,6 +82,16 @@ def solve(inst: Instrument, briefing: Briefing, known: dict | None = None) -> Re
     res = Result({"x": x, "y": y}, 0.0, why, debug={"candidate": best.to_dict(), "recognised": found is not None, "focus_score": focus_score})
     trace.result("locate", res)
     return res
+
+
+def _recorded_target(challenge_id: str) -> dict | None:
+    """Target position and focus from an earlier scored run (recorded.py), only where the server accepted the value
+    measured there. _reuse checks only that the view has edges, not that it shows the right feature, so a position
+    from a run that failed (the spiral run went to the heater) is not reused."""
+    rec = recorded.settings(challenge_id)
+    if not rec or not rec.get("target_verified") or not rec.get("target"):
+        return None
+    return {**rec["target"], **({"focus": rec["focus"]} if rec.get("focus") else {})}
 
 
 def _reuse(inst: Instrument, known: dict, beam: dict) -> Result | None:
