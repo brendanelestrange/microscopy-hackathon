@@ -13,13 +13,15 @@ from microscopy.orchestrator.llm import RecordingLLM, ReplayLLM, ScriptedLLM, de
 CID = "um-asic-pad"
 
 
-def go(turns, **kw):
-    inst = FakeInstrument.for_challenge(CID, seed=1)
+def go(turns, cid=CID, **kw):
+    """The loop alone (prelude off) unless a test passes prelude=True."""
+    kw.setdefault("prelude", False)
+    inst = FakeInstrument.for_challenge(cid, seed=1)
     llm = ScriptedLLM(turns)
     tr = trace.MemoryTracer()
     prev = trace.set_current(tr)
     try:
-        res = run_agent(inst, challenges.briefing(CID), llm=llm, **kw)
+        res = run_agent(inst, challenges.briefing(cid), llm=llm, **kw)
     finally:
         trace.set_current(prev)
     return res, llm, tr.events, inst
@@ -27,7 +29,8 @@ def go(turns, **kw):
 
 def test_demo_script_end_to_end_never_submits():
     res, _llm, events, _inst = go(demo_script(CID))
-    assert res.debug["agent_stop"] == "proposed" and not res.debug["fallback"]
+    # the fake's measure passes every gate, so the run proposes it without waiting for the script's propose_submit
+    assert res.debug["agent_stop"] in ("proposed", "auto_propose") and not res.debug["fallback"]
     assert res.debug["would_submit"] and not res.debug["submitted"]
     acts = [e["action"] for e in events if e["module"] in ("agent", "human")]
     assert "tool_call" in acts and "approval_request" in acts and "approval" in acts
@@ -92,7 +95,7 @@ def test_refusal_and_llm_errors_fall_back_to_scripted():
             raise ConnectionError("api down")
 
     inst = FakeInstrument.for_challenge(CID, seed=1)
-    res = run_agent(inst, challenges.briefing(CID), llm=Boom())
+    res = run_agent(inst, challenges.briefing(CID), llm=Boom(), prelude=False)
     assert res.debug["agent_stop"] == "llm_error" and res.debug["would_submit"]
 
 
@@ -117,11 +120,11 @@ def test_tool_schemas_are_valid():
 def test_cassette_roundtrip(tmp_path):
     path = tmp_path / "c.json"
     inst = FakeInstrument.for_challenge(CID, seed=1)
-    run_agent(inst, challenges.briefing(CID), llm=RecordingLLM(ScriptedLLM(demo_script(CID)), path))
+    run_agent(inst, challenges.briefing(CID), llm=RecordingLLM(ScriptedLLM(demo_script(CID)), path), prelude=False)
     n = len(json.loads(path.read_text()))
     inst = FakeInstrument.for_challenge(CID, seed=1)
-    res = run_agent(inst, challenges.briefing(CID), llm=ReplayLLM(path))
-    assert n >= 7 and res.debug["agent_stop"] == "proposed"
+    res = run_agent(inst, challenges.briefing(CID), llm=ReplayLLM(path), prelude=False)
+    assert n >= 6 and res.debug["agent_stop"] in ("proposed", "auto_propose")
 
 
 @pytest.mark.llm
@@ -184,9 +187,11 @@ def test_budget_warning_before_turns_run_out(monkeypatch):
 
 def test_heavy_tool_refused_when_actions_would_run_out():
     """Live um-lens-period: a refocus (39-64 actions) ran past the 180-action budget and the run ended unsubmitted."""
+    from microscopy import config
+    from microscopy.measure.refocus import MAX_WRITES
     from microscopy.orchestrator import agent
 
-    assert agent.TOOL_WRITES["refocus"] == 30  # the measure module's contract for the new refocus
+    assert config.TOOL_WRITES["refocus"] >= MAX_WRITES  # the refusal must cover the measure module's worst case
     inst = FakeInstrument.for_challenge(CID, seed=1)
     tools = agent.Tools(inst, challenges.briefing(CID), None)
     inst.ledger.writes = agent.WRITE_BUDGET - 35
@@ -380,3 +385,120 @@ def test_ask_human_hidden_without_an_operator():
     assert "ask_human" not in [t["name"] for t in llm.requests[0]["tools"]]
     _, llm, _, _ = go([("text", "ok")], ask=lambda q: "yes")
     assert "ask_human" in [t["name"] for t in llm.requests[0]["tools"]]
+
+
+# ---- prelude and auto-propose (time per run, live scored runs of 2026-12-17) ---------------------------------------
+
+def _stub_stages(monkeypatch, measure_results):
+    """align / locate / measure that cost nothing; measure.solve returns the given Results in order."""
+    from microscopy import align, locate, measure
+    from microscopy.types import Result
+
+    calls = []
+    monkeypatch.setattr(align, "solve", lambda *a: calls.append("align") or Result({}, 0.0, "aligned"))
+    monkeypatch.setattr(locate, "solve", lambda *a: calls.append("locate") or Result({"x": 0.0, "y": 0.0}, 0.0, "found"))
+    it = iter(measure_results)
+    monkeypatch.setattr(measure, "solve", lambda *a: calls.append("measure") or next(it))
+    return calls
+
+
+def test_prelude_runs_the_stages_before_the_first_llm_call(monkeypatch):
+    """Every live run spent its first 4 turns asking for align, locate, measure, get_state."""
+    from microscopy.types import Result
+
+    calls = _stub_stages(monkeypatch, [Result({"value": 4.0e-7}, 0.5, "box fit; gates failed: G3")])
+    res, llm, events, _ = go([("propose_submit", {"value": None, "confidence": 0.5, "why": "x"})], prelude=True)
+    assert calls == ["align", "locate", "measure"]
+    first = llm.requests[0]["messages"][0]["content"]
+    assert "Already done" in first and "run_stage('measure') -> " in first and "get_state -> " in first
+    assert len(llm.requests) == 1 and res.answer["value"] == 4.0e-7 and res.debug["agent_stop"] == "proposed"
+    pre = [e for e in events if e["action"] == "tool_call" and e["params"].get("prelude")]
+    assert [e["params"]["tool"] for e in pre] == ["run_stage", "run_stage", "run_stage", "get_state"]
+    llm_calls = [e for e in events if e["action"] == "llm_call"]
+    assert "t_run_s" in llm_calls[0]["params"] and "writes" in llm_calls[0]["params"]
+
+
+def test_prelude_measure_counts_towards_the_cap(monkeypatch):
+    from microscopy.orchestrator import agent
+    from microscopy.types import Result
+
+    _stub_stages(monkeypatch, [Result({}, 0.0, "no band")] * (agent.MAX_MEASURE_STAGES + 1))
+    turns = [("run_stage", {"name": "measure"})] * agent.MAX_MEASURE_STAGES  # the prelude already ran one
+    _res, llm, _, _ = go(turns, prelude=True)
+    last = llm.requests[agent.MAX_MEASURE_STAGES]["messages"][-1]["content"][0]
+    assert last["is_error"] and "already ran" in last["content"]
+
+
+def test_all_gates_passed_in_the_prelude_needs_no_llm_call(monkeypatch):
+    """Live um-lens-diameter: confidence 1.0 at 94 s, then 2 more turns and a get_state before the submit at 98 s."""
+    from microscopy.types import Result
+
+    _stub_stages(monkeypatch, [Result({"value": 4.269e-4}, 1.0, "circle fit; gates failed: none")])
+    seen = []
+    res, llm, events, _ = go([("get_state", {})], cid="um-lens-diameter", prelude=True,
+                             approve=lambda p: seen.append(p) or True)
+    assert llm.requests == [] and res.debug["turns"] == 0
+    assert res.debug["agent_stop"] == "auto_propose" and res.answer["value"] == 4.269e-4 and res.confidence == 1.0
+    assert seen and seen[0]["value"] == 4.269e-4  # the human gate on the proposal still runs
+    assert any(e["action"] == "auto_propose" for e in events)
+
+
+def test_auto_propose_still_needs_the_live_confirm(monkeypatch):
+    from microscopy.types import Result
+
+    _stub_stages(monkeypatch, [Result({"value": 4.269e-4}, 1.0, "circle fit")])
+    calls = []
+    res, *_ = go([], cid="um-lens-diameter", prelude=True, dry_run=False, confirm=lambda b, r: calls.append(1) or False)
+    assert calls == [1] and not res.debug["submitted"]
+
+
+def test_agreement_ends_the_run_without_another_turn(monkeypatch):
+    """Live um-mems-pitch: scripted 14.467 then 14.447 um agreed at 264 s; 3 more turns, submitted at 272 s."""
+    from microscopy.types import Result
+
+    _stub_stages(monkeypatch, [Result({"value": 1.4467e-5}, 0.5, "comb fit; gates failed: G3"),
+                               Result({"value": 1.4447e-5}, 0.5, "comb fit; gates failed: G3")])
+    turns = [("run_stage", {"name": "measure"}), ("acquire_view", {}),
+             ("propose_submit", {"value": None, "confidence": 0.9, "why": "x"})]
+    res, llm, _, _ = go(turns, cid="um-mems-pitch", prelude=True)
+    assert len(llm.requests) == 1 and res.debug["agent_stop"] == "auto_propose"
+    assert res.answer["value"] == 1.4447e-5 and res.confidence == 0.5  # the latest of the two; its own gate share
+
+
+def test_one_good_reading_or_a_repeat_alone_is_left_to_claude(monkeypatch):
+    """Tier 3 (two good readings at one view, no scripted value) is not proposed by rule: um-lens-pillar-diameter's
+    471/467 nm would have passed it and were wrong."""
+    from microscopy import measure
+
+    monkeypatch.setattr(measure, "measure_feature", lambda *a, **k: _fake_measurement(True))
+    res, llm, _, _ = go([("measure_feature", {}), ("measure_feature", {}),
+                         ("propose_submit", {"value": None, "confidence": 0.7, "why": "x"})])
+    assert len(llm.requests) == 3 and res.debug["agent_stop"] == "proposed"
+
+
+def test_prelude_stage_error_goes_to_claude(monkeypatch):
+    from microscopy import measure
+    from microscopy.types import Result
+
+    _stub_stages(monkeypatch, [Result({}, 0.0, "unused")])
+
+    def boom(*a):
+        raise RuntimeError("solver crashed")
+
+    monkeypatch.setattr(measure, "solve", boom)
+    res, llm, _, _ = go([("text", "nothing to propose")], prelude=True)
+    assert "Error: RuntimeError: solver crashed" in llm.requests[0]["messages"][0]["content"]
+    assert res.debug["fallback"] and res.debug["would_submit"]
+
+
+def test_refocus_runs_once_per_run(monkeypatch):
+    """Live: no second refocus helped; um-pic-grating-pitch and um-lens-period ran out of actions in theirs."""
+    from microscopy import measure
+
+    calls = []
+    monkeypatch.setattr(measure, "refocus", lambda inst: calls.append(1))
+    tools, _ = _tools()
+    tools.call("refocus", {})
+    with pytest.raises(ValueError, match="refocus already ran"):
+        tools.call("refocus", {})
+    assert calls == [1]
